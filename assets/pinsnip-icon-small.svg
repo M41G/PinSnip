@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="256" height="256" viewBox="0 0 256 256">
+  <!-- 16-24 px version of pinsnip-icon.svg: no minus/close marks, heavier strokes, bigger pin. -->
+  <defs>
+    <g id="pin-head">
+      <rect x="-24" y="-50" width="48" height="13" rx="6.5"/>
+      <path d="M-13 -40 H13 L19 -6 H-19 Z"/>
+      <rect x="-34" y="-8" width="68" height="13" rx="6.5"/>
+    </g>
+  </defs>
+  <g transform="translate(14 14) scale(0.9)">
+    <rect x="30" y="70" width="212" height="170" rx="36" fill="#fff" stroke="#0A80F5" stroke-width="28"/>
+    <path d="M82 150 V124 H108 M164 124 H190 V150 M82 162 V188 H108 M164 188 H190 V162" fill="none" stroke="#333" stroke-width="22" stroke-linecap="square"/>
+    <g transform="translate(68 92) rotate(-34) scale(1.6)" stroke-linejoin="round" stroke-linecap="round">
+      <use xlink:href="#pin-head" fill="#fff" stroke="#fff" stroke-width="9"/>
+      <path d="M0 5 V24" stroke="#fff" stroke-width="17"/>
+      <use xlink:href="#pin-head" fill="#0A80F5"/>
+      <path d="M0 5 V24" stroke="#0A80F5" stroke-width="8"/>
+    </g>
+  </g>
+</svg>

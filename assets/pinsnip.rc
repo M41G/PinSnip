@@ -1,0 +1,2 @@
+// App icon: exe file, tray, taskbar and Alt+Tab. Id 1 = APP_ICON in main.rs.
+1 ICON "pinsnip.ico"

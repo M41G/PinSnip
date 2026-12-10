@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="256" height="256" viewBox="0 0 256 256">
+  <defs>
+    <!-- Push pin head drawn upright, base plate centred on the origin; the needle points down. -->
+    <g id="pin-head">
+      <rect x="-24" y="-50" width="48" height="13" rx="6.5"/>
+      <path d="M-13 -40 H13 L19 -6 H-19 Z"/>
+      <rect x="-34" y="-8" width="68" height="13" rx="6.5"/>
+    </g>
+  </defs>
+  <g transform="translate(15 17) scale(0.9)">
+    <!-- Snip window: white inside so the dark marks read on a dark taskbar too. -->
+    <rect x="24" y="64" width="224" height="180" rx="32" fill="#fff" stroke="#0A80F5" stroke-width="17"/>
+    <g fill="none" stroke="#333" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M152 102 H176 M197 94 L214 111 M214 94 L197 111" stroke-width="7"/>
+      <path d="M61 164 V144 Q61 134 71 134 H91 M180 134 H200 Q210 134 210 144 V164 M61 184 V204 Q61 214 71 214 H91 M180 214 H200 Q210 214 210 204 V184" stroke-width="9"/>
+    </g>
+    <g transform="translate(60 89) rotate(-34) scale(1.4)" stroke-linejoin="round" stroke-linecap="round">
+      <!-- White halo cuts the pin out of the frame behind it. -->
+      <use xlink:href="#pin-head" fill="#fff" stroke="#fff" stroke-width="8"/>
+      <path d="M0 5 V26" stroke="#fff" stroke-width="15"/>
+      <use xlink:href="#pin-head" fill="#0A80F5"/>
+      <path d="M0 5 V26" stroke="#0A80F5" stroke-width="7"/>
+    </g>
+  </g>
+</svg>
