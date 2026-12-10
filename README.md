@@ -44,6 +44,7 @@ Press **Ctrl+Shift+S**, drag a box, and that part of the screen stays in front o
 | Resize a snip | Drag any edge or corner |
 | Copy / Pin / Close | Hover the snip, use the buttons in its top-right corner |
 | Close the active snip | <kbd>Alt</kbd> + <kbd>F4</kbd> |
+| Change the hotkey | Right-click the tray icon, then **Change hotkey** |
 | Quit PinSnip | Right-click the tray icon, then **Quit** |
 
 ## Download
@@ -67,15 +68,9 @@ cargo build --release
 
 ## Configuration
 
-The hotkey is set at the top of [`src/main.rs`](src/main.rs):
+To change the hotkey, right-click the tray icon, choose **Change hotkey**, and press the new shortcut. It needs <kbd>Ctrl</kbd>, <kbd>Alt</kbd> or <kbd>Win</kbd> with a key, or an F-key on its own. If another app already owns the shortcut, PinSnip says so and keeps the old one.
 
-```rust
-const HOTKEY_MODIFIERS: HOT_KEY_MODIFIERS = MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT;
-const HOTKEY_KEY: u32 = 'S' as u32;
-const HOTKEY_LABEL: &str = "Ctrl+Shift+S";
-```
-
-Change them and rebuild. While PinSnip is running it owns that shortcut in every app.
+The choice is saved in the registry under `HKEY_CURRENT_USER\Software\PinSnip`. While PinSnip is running it owns that shortcut in every app.
 
 ## How it works
 

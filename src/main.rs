@@ -8,17 +8,19 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::{Dwm::*, Gdi::*};
-use windows_sys::Win32::System::{DataExchange::*, LibraryLoader::GetModuleHandleW, Memory::*, Threading::CreateMutexW};
+use windows_sys::Win32::System::{DataExchange::*, LibraryLoader::GetModuleHandleW, Memory::*, Registry::*, Threading::CreateMutexW};
 use windows_sys::Win32::UI::{HiDpi::*, Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*};
 use windows_sys::core::{PCWSTR, w};
 
-const HOTKEY_MODIFIERS: HOT_KEY_MODIFIERS = MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT;
-const HOTKEY_KEY: u32 = 'S' as u32;
-const HOTKEY_LABEL: &str = "Ctrl+Shift+S";
+// A hotkey is packed as modifiers << 16 | virtual key, the form saved in the registry.
+const DEFAULT_HOTKEY: u32 = (MOD_CONTROL | MOD_SHIFT) << 16 | 'S' as u32;
+const SETTINGS_KEY: PCWSTR = w!("Software\\PinSnip"); // under HKEY_CURRENT_USER
+const HOTKEY_VALUE: PCWSTR = w!("Hotkey");
 
 const WM_TRAY: u32 = WM_APP + 1;
 const MENU_SNIP: usize = 1;
 const MENU_QUIT: usize = 2;
+const MENU_HOTKEY: usize = 3;
 const HOVER_TIMER: usize = 1;
 const HOVER_POLL_MS: u32 = 100;
 
@@ -45,6 +47,12 @@ const WHITE: COLORREF = 0x00FF_FFFF;
 const BUTTON_FILL: COLORREF = 0x0020_2020;
 const BUTTON_HOT_FILL: COLORREF = 0x0040_4040;
 const CLOSE_HOT_FILL: COLORREF = 0x001C_2BC4; // Windows close red (196, 43, 28)
+const BRAND_BLUE: COLORREF = 0x00F5_800A; // logo blue (10, 128, 245)
+const PICKER_BACKGROUND: COLORREF = 0x0020_2020;
+const HINT_GRAY: COLORREF = 0x00A0_A0A0;
+const ERROR_RED: COLORREF = 0x006B_6BFF; // (255, 107, 107)
+const PICKER_WIDTH: i32 = 380; // hotkey picker, 96-dpi px
+const PICKER_HEIGHT: i32 = 150;
 const BUTTON_ALPHA: u8 = 190;
 const BUTTON_HOT_ALPHA: u8 = 235;
 // Soft shadow under each snip, sizes in 96-dpi pixels. Radius matches Windows 11 round corners.
@@ -54,6 +62,7 @@ const SHADOW_ALPHA: f32 = 0.35;
 const CORNER_RADIUS: i32 = 8;
 
 static OVERLAY_OPEN: AtomicBool = AtomicBool::new(false);
+static HOTKEY: AtomicU32 = AtomicU32::new(DEFAULT_HOTKEY);
 static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
 
 /// 32bpp top-down bitmap selected into its own memory DC.
@@ -145,15 +154,19 @@ fn main() {
         register_class(w!("PinSnipOverlay"), overlay_proc, IDC_CROSS, 0);
         register_class(w!("PinSnipWindow"), snip_proc, IDC_ARROW, CS_HREDRAW | CS_VREDRAW);
         register_class(w!("PinSnipShadow"), DefWindowProcW, IDC_ARROW, 0);
+        register_class(w!("PinSnipHotkey"), picker_proc, IDC_ARROW, 0);
 
         // Never shown: owns the hotkey and the tray icon.
         let main = CreateWindowExW(0, w!("PinSnipMain"), w!("PinSnip"), 0, 0, 0, 0, 0, null_mut(), null_mut(), instance(), null());
-        if RegisterHotKey(main, 1, HOTKEY_MODIFIERS, HOTKEY_KEY) == 0 {
-            let text = wide(&format!("{HOTKEY_LABEL} is already used by another app. Change HOTKEY_KEY in main.rs."));
-            MessageBoxW(null_mut(), text.as_ptr(), w!("PinSnip"), MB_ICONERROR);
-            return;
-        }
+        HOTKEY.store(load_hotkey(), Relaxed);
         add_tray_icon(main);
+        if !register_hotkey(main, HOTKEY.load(Relaxed)) {
+            let text = wide(&format!(
+                "{} is already used by another app.\n\nRight-click the PinSnip tray icon and choose Change hotkey.",
+                hotkey_label(HOTKEY.load(Relaxed))
+            ));
+            MessageBoxW(null_mut(), text.as_ptr(), w!("PinSnip"), MB_ICONWARNING);
+        }
 
         let mut msg: MSG = zeroed();
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
@@ -195,16 +208,31 @@ unsafe fn add_tray_icon(main: HWND) {
         // Small-icon size picks the hand-tuned 16-24 px image instead of a shrunk 32 px one.
         let (icon_width, icon_height) = (GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON));
         data.hIcon = LoadImageW(instance(), APP_ICON, IMAGE_ICON, icon_width, icon_height, 0);
-        let tip = wide(&format!("PinSnip ({HOTKEY_LABEL})"));
-        data.szTip[..tip.len()].copy_from_slice(&tip);
+        set_tray_tip(&mut data);
         Shell_NotifyIconW(NIM_ADD, &data);
     }
+}
+
+/// Shows the current hotkey in the tray icon's tooltip.
+unsafe fn update_tray_tip(main: HWND) {
+    let mut data = tray_icon_data(main);
+    data.uFlags = NIF_TIP;
+    set_tray_tip(&mut data);
+    unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) };
+}
+
+fn set_tray_tip(data: &mut NOTIFYICONDATAW) {
+    let tip = wide(&format!("PinSnip ({})", hotkey_label(HOTKEY.load(Relaxed))));
+    data.szTip[..tip.len()].copy_from_slice(&tip);
 }
 
 unsafe fn show_tray_menu(main: HWND) {
     unsafe {
         let menu = CreatePopupMenu();
         AppendMenuW(menu, MF_STRING, MENU_SNIP, w!("Snip"));
+        let change = wide(&format!("Change hotkey ({})...", hotkey_label(HOTKEY.load(Relaxed))));
+        AppendMenuW(menu, MF_STRING, MENU_HOTKEY, change.as_ptr());
+        AppendMenuW(menu, MF_SEPARATOR, 0, null());
         AppendMenuW(menu, MF_STRING, MENU_QUIT, w!("Quit"));
         let mut cursor = POINT::default();
         GetCursorPos(&mut cursor);
@@ -213,11 +241,223 @@ unsafe fn show_tray_menu(main: HWND) {
         DestroyMenu(menu);
         match choice as usize {
             MENU_SNIP => start_snip(),
+            MENU_HOTKEY => open_hotkey_picker(main),
             MENU_QUIT => {
                 Shell_NotifyIconW(NIM_DELETE, &tray_icon_data(main));
                 PostQuitMessage(0);
             }
             _ => {}
+        }
+    }
+}
+
+unsafe fn register_hotkey(main: HWND, hotkey: u32) -> bool {
+    unsafe { RegisterHotKey(main, 1, hotkey >> 16 | MOD_NOREPEAT, hotkey & 0xFFFF) != 0 }
+}
+
+/// The saved hotkey, or the default when none is saved yet.
+fn load_hotkey() -> u32 {
+    let (mut value, mut size) = (0u32, size_of::<u32>() as u32);
+    let found = unsafe {
+        RegGetValueW(HKEY_CURRENT_USER, SETTINGS_KEY, HOTKEY_VALUE, RRF_RT_REG_DWORD, null_mut(), (&raw mut value).cast(), &mut size)
+    } == ERROR_SUCCESS;
+    if found && value & 0xFFFF != 0 { value } else { DEFAULT_HOTKEY }
+}
+
+fn save_hotkey(hotkey: u32) {
+    unsafe { RegSetKeyValueW(HKEY_CURRENT_USER, SETTINGS_KEY, HOTKEY_VALUE, REG_DWORD, (&raw const hotkey).cast(), size_of::<u32>() as u32) };
+}
+
+/// "Ctrl+Shift+S" for a packed hotkey.
+fn hotkey_label(hotkey: u32) -> String {
+    modifier_prefix(hotkey >> 16) + &key_name(hotkey & 0xFFFF)
+}
+
+/// "Ctrl+Alt+Shift+Win+" for the modifiers that are set.
+fn modifier_prefix(modifiers: u32) -> String {
+    [(MOD_CONTROL, "Ctrl+"), (MOD_ALT, "Alt+"), (MOD_SHIFT, "Shift+"), (MOD_WIN, "Win+")]
+        .iter()
+        .filter(|(flag, _)| modifiers & flag != 0)
+        .map(|(_, text)| *text)
+        .collect()
+}
+
+fn key_name(virtual_key: u32) -> String {
+    match virtual_key {
+        0x30..=0x39 | 0x41..=0x5A => char::from(virtual_key as u8).to_string(), // digits and letters
+        0x70..=0x87 => format!("F{}", virtual_key - 0x6F),
+        _ => {
+            // Navigation keys share scan codes with the number pad: the extended bit tells them apart.
+            let extended = matches!(virtual_key, 0x21..=0x28 | 0x2C..=0x2E | 0x6F | 0x90);
+            let scan_code = unsafe { MapVirtualKeyW(virtual_key, MAPVK_VK_TO_VSC) };
+            let mut name = [0u16; 64];
+            let length = unsafe { GetKeyNameTextW((scan_code << 16 | (extended as u32) << 24) as i32, name.as_mut_ptr(), name.len() as i32) };
+            String::from_utf16_lossy(&name[..length.max(0) as usize])
+        }
+    }
+}
+
+/// Modifier keys held down right now, as RegisterHotKey flags.
+unsafe fn held_modifiers() -> u32 {
+    let down = |key: VIRTUAL_KEY| unsafe { GetKeyState(key as i32) } < 0;
+    let mut modifiers = 0;
+    for (key, flag) in [(VK_CONTROL, MOD_CONTROL), (VK_MENU, MOD_ALT), (VK_SHIFT, MOD_SHIFT), (VK_LWIN, MOD_WIN), (VK_RWIN, MOD_WIN)] {
+        if down(key) {
+            modifiers |= flag;
+        }
+    }
+    modifiers
+}
+
+/// Whether a key can be a hotkey on its own (F-keys, Print Screen, Pause) or needs Ctrl, Alt or
+/// Win with it, so plain typing keys are never taken over.
+fn needs_modifier(virtual_key: u32, modifiers: u32) -> bool {
+    let stands_alone = matches!(virtual_key, 0x70..=0x87) || virtual_key == VK_SNAPSHOT as u32 || virtual_key == VK_PAUSE as u32;
+    !stands_alone && modifiers & (MOD_CONTROL | MOD_ALT | MOD_WIN) == 0
+}
+
+fn is_modifier_key(virtual_key: u32) -> bool {
+    matches!(virtual_key, 0x10..=0x12 | 0xA0..=0xA5 | 0x5B | 0x5C) // Shift, Ctrl, Alt, left/right variants, Win
+}
+
+/// Small window that waits for the new hotkey to be pressed.
+struct HotkeyPicker {
+    main: HWND,
+    shown: String,         // the combination on display
+    error: Option<String>, // replaces the hint after a rejected combination
+    saved: bool,
+}
+
+/// Opens the picker centered on the monitor under the cursor. The current hotkey is released
+/// while it is open, so pressing it is captured instead of starting a snip.
+unsafe fn open_hotkey_picker(main: HWND) {
+    unsafe {
+        let existing = FindWindowW(w!("PinSnipHotkey"), null());
+        if !existing.is_null() {
+            SetForegroundWindow(existing);
+            return;
+        }
+        UnregisterHotKey(main, 1);
+        let mut cursor = POINT::default();
+        GetCursorPos(&mut cursor);
+        let monitor = MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST);
+        let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..zeroed() };
+        GetMonitorInfoW(monitor, &mut info);
+        let (mut dpi, mut unused) = (96, 96);
+        GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi, &mut unused);
+        let (picker_width, picker_height) = (PICKER_WIDTH * dpi as i32 / 96, PICKER_HEIGHT * dpi as i32 / 96);
+        let work = info.rcWork;
+        let hwnd = CreateWindowExW(
+            WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+            w!("PinSnipHotkey"),
+            w!("PinSnip hotkey"),
+            WS_POPUP,
+            work.left + (width(&work) - picker_width) / 2,
+            work.top + (height(&work) - picker_height) / 2,
+            picker_width,
+            picker_height,
+            null_mut(),
+            null_mut(),
+            instance(),
+            null(),
+        );
+        let corner = DWMWCP_ROUND;
+        DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE as u32, (&raw const corner).cast(), size_of_val(&corner) as u32);
+        let border = ACCENT;
+        DwmSetWindowAttribute(hwnd, DWMWA_BORDER_COLOR as u32, (&raw const border).cast(), size_of_val(&border) as u32);
+        attach(hwnd, HotkeyPicker { main, shown: hotkey_label(HOTKEY.load(Relaxed)), error: None, saved: false });
+        ShowWindow(hwnd, SW_SHOW);
+        SetForegroundWindow(hwnd);
+    }
+}
+
+unsafe extern "system" fn picker_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    unsafe {
+        let Some(picker) = state::<HotkeyPicker>(hwnd) else {
+            return DefWindowProcW(hwnd, msg, wparam, lparam);
+        };
+        match msg {
+            WM_PAINT => paint_buffered(hwnd, |dc| draw_picker(hwnd, picker, dc)),
+            WM_ERASEBKGND => return 1,
+            // SYSKEYDOWN carries Alt combinations. Print Screen only ever sends a key-up.
+            WM_KEYDOWN | WM_SYSKEYDOWN => picker_key(hwnd, picker, wparam as u32),
+            WM_KEYUP | WM_SYSKEYUP if wparam == VK_SNAPSHOT as usize => picker_key(hwnd, picker, wparam as u32),
+            WM_KEYUP | WM_SYSKEYUP => {
+                let modifiers = held_modifiers();
+                picker.shown = if modifiers == 0 { hotkey_label(HOTKEY.load(Relaxed)) } else { modifier_prefix(modifiers) + "..." };
+                InvalidateRect(hwnd, null(), 0);
+            }
+            WM_ACTIVATE if wparam & 0xFFFF == WA_INACTIVE as usize => {
+                DestroyWindow(hwnd); // clicked away: cancel
+            }
+            WM_NCDESTROY => {
+                if !picker.saved {
+                    register_hotkey(picker.main, HOTKEY.load(Relaxed)); // cancelled: back to the old hotkey
+                }
+                detach::<HotkeyPicker>(hwnd);
+            }
+            _ => return DefWindowProcW(hwnd, msg, wparam, lparam),
+        }
+        0
+    }
+}
+
+unsafe fn picker_key(hwnd: HWND, picker: &mut HotkeyPicker, virtual_key: u32) {
+    unsafe {
+        let modifiers = held_modifiers();
+        if virtual_key == VK_ESCAPE as u32 && modifiers == 0 {
+            DestroyWindow(hwnd);
+            return;
+        }
+        if is_modifier_key(virtual_key) {
+            picker.shown = modifier_prefix(modifiers) + "...";
+        } else {
+            let hotkey = modifiers << 16 | virtual_key;
+            picker.shown = hotkey_label(hotkey);
+            if needs_modifier(virtual_key, modifiers) {
+                picker.error = Some("Hold Ctrl, Alt or Win with that key.".into());
+            } else if register_hotkey(picker.main, hotkey) {
+                HOTKEY.store(hotkey, Relaxed);
+                save_hotkey(hotkey);
+                update_tray_tip(picker.main);
+                picker.saved = true;
+                DestroyWindow(hwnd);
+                return;
+            } else {
+                picker.error = Some("Already used by another app. Try another.".into());
+            }
+        }
+        InvalidateRect(hwnd, null(), 0);
+    }
+}
+
+unsafe fn draw_picker(hwnd: HWND, picker: &HotkeyPicker, dc: HDC) {
+    unsafe {
+        let mut client = RECT::default();
+        GetClientRect(hwnd, &mut client);
+        let background = CreateSolidBrush(PICKER_BACKGROUND);
+        FillRect(dc, &client, background);
+        DeleteObject(background);
+        SetBkMode(dc, TRANSPARENT as i32);
+
+        let (hint, hint_color) = match &picker.error {
+            Some(error) => (error.as_str(), ERROR_RED),
+            None => ("Hold Ctrl, Alt or Win and press a key. Esc cancels.", HINT_GRAY),
+        };
+        // Title, combination and hint, in rows of 96-dpi px.
+        for (text, top, bottom, size, weight, color) in [
+            ("Press a new shortcut for PinSnip", 18, 46, 15, FW_SEMIBOLD, WHITE),
+            (picker.shown.as_str(), 50, 100, 28, FW_SEMIBOLD, BRAND_BLUE),
+            (hint, 104, 132, 12, FW_NORMAL, hint_color),
+        ] {
+            let font = create_font(scaled(hwnd, size), weight, w!("Segoe UI"));
+            let previous_font = SelectObject(dc, font);
+            SetTextColor(dc, color);
+            let mut row = RECT { left: 0, top: scaled(hwnd, top), right: client.right, bottom: scaled(hwnd, bottom) };
+            let text = wide(text);
+            DrawTextW(dc, text.as_ptr(), -1, &mut row, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            SelectObject(dc, previous_font);
+            DeleteObject(font);
         }
     }
 }
@@ -570,6 +810,27 @@ unsafe fn draw_snip(hwnd: HWND, snip: &Snip, dc: HDC) {
             SelectObject(dc, previous_font);
             DeleteObject(font);
         }
+    }
+}
+
+unsafe fn create_font(pixel_height: i32, weight: u32, face: PCWSTR) -> HFONT {
+    unsafe {
+        CreateFontW(
+            -pixel_height.max(1), // 0 would mean "default size"
+            0,
+            0,
+            0,
+            weight as i32,
+            0,
+            0,
+            0,
+            DEFAULT_CHARSET as u32,
+            OUT_DEFAULT_PRECIS as u32,
+            CLIP_DEFAULT_PRECIS as u32,
+            CLEARTYPE_QUALITY as u32,
+            DEFAULT_PITCH as u32,
+            face,
+        )
     }
 }
 
@@ -931,6 +1192,19 @@ mod tests {
         for (x, y) in [(24, 24), (107, 24), (24, 67), (107, 67), (60, 40)] {
             assert_eq!(alpha(x, y), full, "({x}, {y})");
         }
+    }
+
+    #[test]
+    fn hotkey_labels_and_rules() {
+        assert_eq!(DEFAULT_HOTKEY, 0x0006_0053);
+        assert_eq!(hotkey_label(DEFAULT_HOTKEY), "Ctrl+Shift+S");
+        assert_eq!(hotkey_label((MOD_WIN | MOD_ALT | MOD_CONTROL) << 16 | '7' as u32), "Ctrl+Alt+Win+7");
+        assert_eq!(hotkey_label(0x7B), "F12");
+        assert!(needs_modifier('S' as u32, MOD_SHIFT)); // Shift+S is just a capital S
+        assert!(!needs_modifier('S' as u32, MOD_ALT));
+        assert!(!needs_modifier(0x7B, 0)); // F12 alone is fine
+        assert!(!needs_modifier(VK_SNAPSHOT as u32, 0));
+        assert!(is_modifier_key(VK_LCONTROL as u32) && is_modifier_key(VK_RWIN as u32) && !is_modifier_key('S' as u32));
     }
 
     #[test]
