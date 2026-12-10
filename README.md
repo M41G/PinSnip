@@ -13,7 +13,7 @@
 <p align="center">
   <img alt="Windows 11" src="https://img.shields.io/badge/Windows-11-0A80F5?logo=windows11&logoColor=white">
   <img alt="Rust" src="https://img.shields.io/badge/Rust-2024-2E2E2E?logo=rust&logoColor=white">
-  <img alt="Size" src="https://img.shields.io/badge/exe-~140%20KB-0A80F5">
+  <img alt="Size" src="https://img.shields.io/badge/exe-~240%20KB-0A80F5">
   <img alt="Memory" src="https://img.shields.io/badge/idle%20RAM-~2%20MB-0A80F5">
   <a href="LICENSE"><img alt="MIT License" src="https://img.shields.io/badge/license-MIT-2E2E2E"></a>
 </p>
@@ -32,7 +32,7 @@ Press **Ctrl+Shift+S**, drag a box, and that part of the screen stays in front o
 - **Move and resize.** Drag anywhere to move, drag an edge to resize. The image keeps its shape.
 - **Alt+Tab ready.** Every snip shows up in Alt+Tab and the taskbar.
 - **Private by design.** Snips live only in memory. Closing a snip deletes it for good.
-- **Lightweight.** About 140 KB on disk and about 2 MB of RAM while idle. No runtime, no framework.
+- **Lightweight.** One 240 KB exe and about 2 MB of RAM while idle. No installer, no runtime, no framework.
 
 ## Controls
 
@@ -46,9 +46,17 @@ Press **Ctrl+Shift+S**, drag a box, and that part of the screen stays in front o
 | Close the active snip | <kbd>Alt</kbd> + <kbd>F4</kbd> |
 | Quit PinSnip | Right-click the tray icon, then **Quit** |
 
-## Install
+## Download
 
-Requires Windows 11, [Rust](https://rustup.rs) (MSVC toolchain) and the Windows 10/11 SDK, which ships with the Visual Studio Build Tools.
+Grab `PinSnip.exe` from the [latest release](https://github.com/M41G/PinSnip/releases/latest) and run it. No installer and nothing else to install. Windows 11, 64-bit.
+
+The exe is not code-signed, so the first launch may show **Windows protected your PC**. Click **More info**, then **Run anyway**.
+
+PinSnip runs in the system tray. To start it with Windows, put a shortcut to `pinsnip.exe` in the folder that opens with <kbd>Win</kbd> + <kbd>R</kbd> → `shell:startup`.
+
+## Build from source
+
+Requires [Rust](https://rustup.rs) (MSVC toolchain) and the Windows 10/11 SDK, which ships with the Visual Studio Build Tools.
 
 ```powershell
 git clone https://github.com/M41G/PinSnip.git
@@ -56,8 +64,6 @@ cd PinSnip
 cargo build --release
 .\target\release\pinsnip.exe
 ```
-
-PinSnip runs in the system tray. To start it with Windows, put a shortcut to `pinsnip.exe` in the folder that opens with <kbd>Win</kbd> + <kbd>R</kbd> → `shell:startup`.
 
 ## Configuration
 
