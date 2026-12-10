@@ -1,0 +1,90 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/pinsnip-logo-dark.png">
+    <img src="assets/pinsnip-logo.png" alt="PinSnip" width="420">
+  </picture>
+</p>
+
+<p align="center">
+  <b>Snip any part of your screen and pin it on top as a floating window.</b><br>
+  Tiny, fast, and nothing ever touches your disk.
+</p>
+
+<p align="center">
+  <img alt="Windows 11" src="https://img.shields.io/badge/Windows-11-0A80F5?logo=windows11&logoColor=white">
+  <img alt="Rust" src="https://img.shields.io/badge/Rust-2024-2E2E2E?logo=rust&logoColor=white">
+  <img alt="Size" src="https://img.shields.io/badge/exe-~140%20KB-0A80F5">
+  <img alt="Memory" src="https://img.shields.io/badge/idle%20RAM-~2%20MB-0A80F5">
+</p>
+
+---
+
+## What it does
+
+Press **Ctrl+Shift+S**, drag a box, and that part of the screen stays in front of you as its own window. Keep a reference, a stat, a recipe or a chat message in view while you work or play, then close it when you are done.
+
+## Features
+
+- **Instant capture.** The screen freezes and dims the moment you press the hotkey, so you snip exactly what was there, even if it moves.
+- **Pin on top.** Snips stay above every other window. Unpin with one click.
+- **Copy to clipboard.** Paste the snip into Discord, Paint, Word or anything else.
+- **Move and resize.** Drag anywhere to move, drag an edge to resize. The image keeps its shape.
+- **Alt+Tab ready.** Every snip shows up in Alt+Tab and the taskbar.
+- **Private by design.** Snips live only in memory. Closing a snip deletes it for good.
+- **Lightweight.** About 140 KB on disk and about 2 MB of RAM while idle. No runtime, no framework.
+
+## Controls
+
+| Action | How |
+| --- | --- |
+| Start a snip | <kbd>Ctrl</kbd> + <kbd>Shift</kbd> + <kbd>S</kbd>, or left-click the tray icon |
+| Cancel a snip | <kbd>Esc</kbd> or right-click |
+| Move a snip | Drag anywhere on it |
+| Resize a snip | Drag any edge or corner |
+| Copy / Pin / Close | Hover the snip, use the buttons in its top-right corner |
+| Close the active snip | <kbd>Alt</kbd> + <kbd>F4</kbd> |
+| Quit PinSnip | Right-click the tray icon, then **Quit** |
+
+## Install
+
+Requires Windows 11, [Rust](https://rustup.rs) (MSVC toolchain) and the Windows 10/11 SDK, which ships with the Visual Studio Build Tools.
+
+```powershell
+git clone https://github.com/M41G/PinSnip.git
+cd PinSnip
+cargo build --release
+.\target\release\pinsnip.exe
+```
+
+PinSnip runs in the system tray. To start it with Windows, put a shortcut to `pinsnip.exe` in the folder that opens with <kbd>Win</kbd> + <kbd>R</kbd> → `shell:startup`.
+
+## Configuration
+
+The hotkey is set at the top of [`src/main.rs`](src/main.rs):
+
+```rust
+const HOTKEY_MODIFIERS: HOT_KEY_MODIFIERS = MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT;
+const HOTKEY_KEY: u32 = 'S' as u32;
+const HOTKEY_LABEL: &str = "Ctrl+Shift+S";
+```
+
+Change them and rebuild. While PinSnip is running it owns that shortcut in every app.
+
+## How it works
+
+PinSnip is a single Rust file on raw Win32 and GDI through [`windows-sys`](https://crates.io/crates/windows-sys), with no UI framework.
+
+- One `BitBlt` copies the whole desktop, all monitors, into memory when you press the hotkey.
+- Your selection is cropped into its own bitmap, and the full-screen copy is freed right away.
+- Each snip is a borderless window with rounded corners and a soft shadow drawn by PinSnip itself.
+- Closing a snip frees its bitmap. Nothing is written to disk at any point.
+
+## Project layout
+
+```
+src/main.rs        the whole app
+build.rs           embeds the app icon into the exe
+assets/            logo, icon sources (SVG) and pinsnip.ico
+```
+
+To rebuild the icon after editing the SVGs, run `assets\build-icon.ps1` (uses Microsoft Edge to render).
