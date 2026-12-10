@@ -15,6 +15,7 @@
   <img alt="Rust" src="https://img.shields.io/badge/Rust-2024-2E2E2E?logo=rust&logoColor=white">
   <img alt="Size" src="https://img.shields.io/badge/exe-~140%20KB-0A80F5">
   <img alt="Memory" src="https://img.shields.io/badge/idle%20RAM-~2%20MB-0A80F5">
+  <a href="LICENSE"><img alt="MIT License" src="https://img.shields.io/badge/license-MIT-2E2E2E"></a>
 </p>
 
 ---
@@ -88,3 +89,7 @@ assets/            logo, icon sources (SVG) and pinsnip.ico
 ```
 
 To rebuild the icon after editing the SVGs, run `assets\build-icon.ps1` (uses Microsoft Edge to render).
+
+## License
+
+[MIT](LICENSE) © M41G
