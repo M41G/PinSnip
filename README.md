@@ -24,6 +24,12 @@
 
 Press **Ctrl+Shift+S**, drag a box, and that part of the screen stays in front of you as its own window. Keep a reference, a stat, a recipe or a chat message in view while you work or play, then close it when you are done.
 
+## Why I built it
+
+I made PinSnip for theorycrafting in Old School RuneScape and World of Warcraft. The numbers I needed were always sitting in another tab: a drop table, a few stats, part of a guide. It was too much to remember, but not enough to give up half my screen to a split view. So I kept Alt+Tabbing out and back in, over and over.
+
+PinSnip fixes exactly that. Snip the part you need, and it stays on top of the game right where you can see it.
+
 ## Features
 
 - **Instant capture.** The screen freezes and dims the moment you press the hotkey, so you snip exactly what was there, even if it moves.
