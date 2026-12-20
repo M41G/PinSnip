@@ -1,5 +1,6 @@
 # Rebuilds pinsnip.ico from the two SVGs: the simplified one for 16-24 px, the full one above.
 # Renders with headless Edge; every icon entry is stored as PNG (supported since Vista).
+# Run  node assets/shrink-icon.js  afterwards: it cuts the icon to under half the size.
 $here = $PSScriptRoot
 $edge = "${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe"
 $work = Join-Path $env:TEMP ("pinsnip-icon-" + [guid]::NewGuid())

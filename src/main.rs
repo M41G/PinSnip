@@ -6,7 +6,7 @@
 
 extern crate alloc;
 
-use alloc::{boxed::Box, string::String, vec::Vec};
+use alloc::boxed::Box;
 use core::arch::x86_64::{_mm_cvtss_f32, _mm_set_ss, _mm_sqrt_ss};
 use core::mem::zeroed;
 use core::ptr::{null, null_mut};
@@ -28,9 +28,12 @@ const MENU_SNIP: usize = 1;
 const MENU_QUIT: usize = 2;
 const MENU_HOTKEY: usize = 3;
 const HOVER_TIMER: usize = 1;
+const IDLE_TIMER: usize = 2; // on the main window; no other timer may use this id
+const IDLE_MS: u32 = 3000; // quiet time before idle memory is handed back to Windows
 const HOVER_POLL_MS: u32 = 100;
 
 const DIM_STRIP_ROWS: i32 = 64;
+const TEXT_CAPACITY: usize = 160; // UTF-16 units; the longest message is about 130
 const MIN_SELECTION: i32 = 4;
 const MIN_SNIP_SIZE: i32 = 24;
 // Sizes in 96-dpi pixels, scaled to the monitor's dpi.
@@ -183,14 +186,24 @@ fn panic(_: &core::panic::PanicInfo) -> ! {
 #[unsafe(no_mangle)]
 static _fltused: i32 = 0;
 
-/// The compiler turns copies into calls to memcpy; the C runtime normally supplies it.
-// shortcut: only memcpy, the one such call the release exe makes; if the linker ever reports
-// memset, memmove or memcmp as unresolved, add it here the same way.
+/// The compiler turns copies and fills into calls to memcpy and memset; the C runtime normally
+/// supplies them.
+// shortcut: only the two the release exe calls; if the linker ever reports memmove or memcmp
+// as unresolved, add it here the same way.
 #[cfg(not(test))]
 #[unsafe(no_mangle)]
 unsafe extern "C" fn memcpy(destination: *mut u8, source: *const u8, count: usize) -> *mut u8 {
     unsafe {
         core::arch::asm!("rep movsb", inout("rcx") count => _, inout("rdi") destination => _, inout("rsi") source => _, options(nostack, preserves_flags));
+    }
+    destination
+}
+
+#[cfg(not(test))]
+#[unsafe(no_mangle)]
+unsafe extern "C" fn memset(destination: *mut u8, value: i32, count: usize) -> *mut u8 {
+    unsafe {
+        core::arch::asm!("rep stosb", inout("rcx") count => _, inout("rdi") destination => _, in("al") value as u8, options(nostack, preserves_flags));
     }
     destination
 }
@@ -235,18 +248,21 @@ fn main() {
         HOTKEY.store(load_hotkey(), Relaxed);
         add_tray_icon(main);
         if !register_hotkey(main, HOTKEY.load(Relaxed)) {
-            let text = wide(
-                &(hotkey_label(HOTKEY.load(Relaxed))
-                    + " is already used by another app.\n\nRight-click the PinSnip tray icon and choose Change hotkey."),
-            );
+            let text = hotkey_label(HOTKEY.load(Relaxed))
+                .push(" is already used by another app.\n\nRight-click the PinSnip tray icon and choose Change hotkey.");
             MessageBoxW(null_mut(), text.as_ptr(), w!("PinSnip"), MB_ICONWARNING);
         }
 
-        release_idle_memory();
+        SetTimer(main, IDLE_TIMER, IDLE_MS, None);
         let mut msg: MSG = zeroed();
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
+            // Every message pushes the idle timer back, except the timer's own: that would
+            // start it again and wake PinSnip up every few seconds for nothing.
+            if msg.message != WM_TIMER || msg.wParam != IDLE_TIMER {
+                SetTimer(main, IDLE_TIMER, IDLE_MS, None);
+            }
         }
     }
 }
@@ -255,6 +271,10 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
     unsafe {
         match msg {
             WM_HOTKEY => start_snip(),
+            WM_TIMER if wparam == IDLE_TIMER => {
+                KillTimer(hwnd, IDLE_TIMER);
+                release_idle_memory();
+            }
             WM_TRAY => match lparam as u32 {
                 WM_LBUTTONUP => start_snip(),
                 WM_RBUTTONUP => show_tray_menu(hwnd),
@@ -297,15 +317,15 @@ unsafe fn update_tray_tip(main: HWND) {
 }
 
 fn set_tray_tip(data: &mut NOTIFYICONDATAW) {
-    let tip = wide(&(String::from("PinSnip (") + &hotkey_label(HOTKEY.load(Relaxed)) + ")"));
-    data.szTip[..tip.len()].copy_from_slice(&tip);
+    let tip = Text::new().push("PinSnip (").append(&hotkey_label(HOTKEY.load(Relaxed))).push(")");
+    data.szTip[..tip.length].copy_from_slice(tip.units());
 }
 
 unsafe fn show_tray_menu(main: HWND) {
     unsafe {
         let menu = CreatePopupMenu();
         AppendMenuW(menu, MF_STRING, MENU_SNIP, w!("Snip"));
-        let change = wide(&(String::from("Change hotkey (") + &hotkey_label(HOTKEY.load(Relaxed)) + ")..."));
+        let change = Text::new().push("Change hotkey (").append(&hotkey_label(HOTKEY.load(Relaxed))).push(")...");
         AppendMenuW(menu, MF_STRING, MENU_HOTKEY, change.as_ptr());
         AppendMenuW(menu, MF_SEPARATOR, 0, null());
         AppendMenuW(menu, MF_STRING, MENU_QUIT, w!("Quit"));
@@ -343,41 +363,89 @@ fn save_hotkey(hotkey: u32) {
     unsafe { RegSetKeyValueW(HKEY_CURRENT_USER, SETTINGS_KEY, HOTKEY_VALUE, REG_DWORD, (&raw const hotkey).cast(), size_of::<u32>() as u32) };
 }
 
+/// A short piece of UI text as null-terminated UTF-16 in a fixed buffer, the form Windows takes.
+/// Text that does not fit is cut off.
+#[derive(Clone, Copy)]
+struct Text {
+    buffer: [u16; TEXT_CAPACITY],
+    length: usize, // without the null at the end
+}
+
+impl Text {
+    fn new() -> Text {
+        Text { buffer: [0; TEXT_CAPACITY], length: 0 }
+    }
+
+    fn units(&self) -> &[u16] {
+        &self.buffer[..self.length]
+    }
+
+    fn as_ptr(&self) -> PCWSTR {
+        self.buffer.as_ptr()
+    }
+
+    fn push_unit(mut self, unit: u16) -> Text {
+        if self.length < TEXT_CAPACITY - 1 {
+            self.buffer[self.length] = unit;
+            self.length += 1;
+        }
+        self
+    }
+
+    /// Appends `text`, which must be plain ASCII like all of PinSnip's own wording.
+    fn push(mut self, text: &str) -> Text {
+        for byte in text.bytes() {
+            self = self.push_unit(byte as u16);
+        }
+        self
+    }
+
+    fn append(mut self, other: &Text) -> Text {
+        for &unit in other.units() {
+            self = self.push_unit(unit);
+        }
+        self
+    }
+
+    /// Appends the name of a key: "S", "F12", or what Windows calls it ("Page Up").
+    fn push_key_name(mut self, virtual_key: u32) -> Text {
+        match virtual_key {
+            0x30..=0x39 | 0x41..=0x5A => self.push_unit(virtual_key as u16), // digits and letters
+            0x70..=0x87 => {
+                let number = (virtual_key - 0x6F) as u16; // F1 to F24
+                self = self.push("F");
+                if number >= 10 {
+                    self = self.push_unit('0' as u16 + number / 10);
+                }
+                self.push_unit('0' as u16 + number % 10)
+            }
+            _ => {
+                // Navigation keys share scan codes with the number pad: the extended bit tells them apart.
+                let extended = matches!(virtual_key, 0x21..=0x28 | 0x2C..=0x2E | 0x6F | 0x90);
+                let scan_code = unsafe { MapVirtualKeyW(virtual_key, MAPVK_VK_TO_VSC) };
+                let room = &mut self.buffer[self.length..];
+                let length = unsafe { GetKeyNameTextW((scan_code << 16 | (extended as u32) << 24) as i32, room.as_mut_ptr(), room.len() as i32) };
+                self.length += length.max(0) as usize;
+                self
+            }
+        }
+    }
+}
+
 /// "Ctrl+Shift+S" for a packed hotkey.
-fn hotkey_label(hotkey: u32) -> String {
-    modifier_prefix(hotkey >> 16) + &key_name(hotkey & 0xFFFF)
+fn hotkey_label(hotkey: u32) -> Text {
+    modifier_prefix(hotkey >> 16).push_key_name(hotkey & 0xFFFF)
 }
 
 /// "Ctrl+Alt+Shift+Win+" for the modifiers that are set.
-fn modifier_prefix(modifiers: u32) -> String {
-    [(MOD_CONTROL, "Ctrl+"), (MOD_ALT, "Alt+"), (MOD_SHIFT, "Shift+"), (MOD_WIN, "Win+")]
-        .iter()
-        .filter(|(flag, _)| modifiers & flag != 0)
-        .map(|(_, text)| *text)
-        .collect()
-}
-
-fn key_name(virtual_key: u32) -> String {
-    match virtual_key {
-        0x30..=0x39 | 0x41..=0x5A => String::from(char::from(virtual_key as u8)), // digits and letters
-        0x70..=0x87 => {
-            let number = (virtual_key - 0x6F) as u8; // F1 to F24
-            let mut name = String::from("F");
-            if number >= 10 {
-                name.push(char::from(b'0' + number / 10));
-            }
-            name.push(char::from(b'0' + number % 10));
-            name
-        }
-        _ => {
-            // Navigation keys share scan codes with the number pad: the extended bit tells them apart.
-            let extended = matches!(virtual_key, 0x21..=0x28 | 0x2C..=0x2E | 0x6F | 0x90);
-            let scan_code = unsafe { MapVirtualKeyW(virtual_key, MAPVK_VK_TO_VSC) };
-            let mut name = [0u16; 64];
-            let length = unsafe { GetKeyNameTextW((scan_code << 16 | (extended as u32) << 24) as i32, name.as_mut_ptr(), name.len() as i32) };
-            String::from_utf16_lossy(&name[..length.max(0) as usize])
+fn modifier_prefix(modifiers: u32) -> Text {
+    let mut prefix = Text::new();
+    for (flag, name) in [(MOD_CONTROL, "Ctrl+"), (MOD_ALT, "Alt+"), (MOD_SHIFT, "Shift+"), (MOD_WIN, "Win+")] {
+        if modifiers & flag != 0 {
+            prefix = prefix.push(name);
         }
     }
+    prefix
 }
 
 /// Modifier keys held down right now, as RegisterHotKey flags.
@@ -406,8 +474,8 @@ fn is_modifier_key(virtual_key: u32) -> bool {
 /// Small window that waits for the new hotkey to be pressed.
 struct HotkeyPicker {
     main: HWND,
-    shown: String,         // the combination on display
-    error: Option<String>, // replaces the hint after a rejected combination
+    shown: Text,                 // the combination on display
+    error: Option<&'static str>, // replaces the hint after a rejected combination
     saved: bool,
 }
 
@@ -444,10 +512,7 @@ unsafe fn open_hotkey_picker(main: HWND) {
             instance(),
             null(),
         );
-        let corner = DWMWCP_ROUND;
-        DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE as u32, (&raw const corner).cast(), size_of_val(&corner) as u32);
-        let border = ACCENT;
-        DwmSetWindowAttribute(hwnd, DWMWA_BORDER_COLOR as u32, (&raw const border).cast(), size_of_val(&border) as u32);
+        round_frame(hwnd);
         attach(hwnd, HotkeyPicker { main, shown: hotkey_label(HOTKEY.load(Relaxed)), error: None, saved: false });
         ShowWindow(hwnd, SW_SHOW);
         SetForegroundWindow(hwnd);
@@ -467,7 +532,7 @@ unsafe extern "system" fn picker_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
             WM_KEYUP | WM_SYSKEYUP if wparam == VK_SNAPSHOT as usize => picker_key(hwnd, picker, wparam as u32),
             WM_KEYUP | WM_SYSKEYUP => {
                 let modifiers = held_modifiers();
-                picker.shown = if modifiers == 0 { hotkey_label(HOTKEY.load(Relaxed)) } else { modifier_prefix(modifiers) + "..." };
+                picker.shown = if modifiers == 0 { hotkey_label(HOTKEY.load(Relaxed)) } else { modifier_prefix(modifiers).push("...") };
                 InvalidateRect(hwnd, null(), 0);
             }
             WM_ACTIVATE if wparam & 0xFFFF == WA_INACTIVE as usize => {
@@ -493,12 +558,12 @@ unsafe fn picker_key(hwnd: HWND, picker: &mut HotkeyPicker, virtual_key: u32) {
             return;
         }
         if is_modifier_key(virtual_key) {
-            picker.shown = modifier_prefix(modifiers) + "...";
+            picker.shown = modifier_prefix(modifiers).push("...");
         } else {
             let hotkey = modifiers << 16 | virtual_key;
             picker.shown = hotkey_label(hotkey);
             if needs_modifier(virtual_key, modifiers) {
-                picker.error = Some("Hold Ctrl, Alt or Win with that key.".into());
+                picker.error = Some("Hold Ctrl, Alt or Win with that key.");
             } else if register_hotkey(picker.main, hotkey) {
                 HOTKEY.store(hotkey, Relaxed);
                 save_hotkey(hotkey);
@@ -507,7 +572,7 @@ unsafe fn picker_key(hwnd: HWND, picker: &mut HotkeyPicker, virtual_key: u32) {
                 DestroyWindow(hwnd);
                 return;
             } else {
-                picker.error = Some("Already used by another app. Try another.".into());
+                picker.error = Some("Already used by another app. Try another.");
             }
         }
         InvalidateRect(hwnd, null(), 0);
@@ -523,21 +588,20 @@ unsafe fn draw_picker(hwnd: HWND, picker: &HotkeyPicker, dc: HDC) {
         DeleteObject(background);
         SetBkMode(dc, TRANSPARENT as i32);
 
-        let (hint, hint_color) = match &picker.error {
-            Some(error) => (error.as_str(), ERROR_RED),
+        let (hint, hint_color) = match picker.error {
+            Some(error) => (error, ERROR_RED),
             None => ("Hold Ctrl, Alt or Win and press a key. Esc cancels.", HINT_GRAY),
         };
         // Title, combination and hint, in rows of 96-dpi px.
         for (text, top, bottom, size, weight, color) in [
-            ("Press a new shortcut for PinSnip", 18, 46, 15, FW_SEMIBOLD, WHITE),
-            (picker.shown.as_str(), 50, 100, 28, FW_SEMIBOLD, BRAND_BLUE),
-            (hint, 104, 132, 12, FW_NORMAL, hint_color),
+            (Text::new().push("Press a new shortcut for PinSnip"), 18, 46, 15, FW_SEMIBOLD, WHITE),
+            (picker.shown, 50, 100, 28, FW_SEMIBOLD, BRAND_BLUE),
+            (Text::new().push(hint), 104, 132, 12, FW_NORMAL, hint_color),
         ] {
             let font = create_font(scaled(hwnd, size), weight, w!("Segoe UI"));
             let previous_font = SelectObject(dc, font);
             SetTextColor(dc, color);
             let mut row = RECT { left: 0, top: scaled(hwnd, top), right: client.right, bottom: scaled(hwnd, bottom) };
-            let text = wide(text);
             DrawTextW(dc, text.as_ptr(), -1, &mut row, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
             SelectObject(dc, previous_font);
             DeleteObject(font);
@@ -623,7 +687,6 @@ unsafe extern "system" fn overlay_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                 }
                 detach::<Overlay>(hwnd);
                 OVERLAY_OPEN.store(false, Relaxed);
-                release_idle_memory();
             }
             _ => return DefWindowProcW(hwnd, msg, wparam, lparam),
         }
@@ -717,10 +780,7 @@ unsafe fn open_snip(overlay: &Overlay, selection: RECT) {
             instance(),
             null(),
         );
-        let corner = DWMWCP_ROUND;
-        DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE as u32, (&raw const corner).cast(), size_of_val(&corner) as u32);
-        let border = ACCENT;
-        DwmSetWindowAttribute(hwnd, DWMWA_BORDER_COLOR as u32, (&raw const border).cast(), size_of_val(&border) as u32);
+        round_frame(hwnd);
         attach(hwnd, Snip { image, pinned: true, hover: false, hot: None, copied: false });
         place_shadow(hwnd, true);
         ShowWindow(shadow, SW_SHOWNOACTIVATE);
@@ -838,10 +898,7 @@ unsafe extern "system" fn snip_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
                 place_shadow(hwnd, true); // spread and offset scale with dpi
                 InvalidateRect(hwnd, null(), 0);
             }
-            WM_NCDESTROY => {
-                detach::<Snip>(hwnd);
-                release_idle_memory();
-            }
+            WM_NCDESTROY => detach::<Snip>(hwnd),
             _ => return DefWindowProcW(hwnd, msg, wparam, lparam),
         }
         0
@@ -863,22 +920,7 @@ unsafe fn draw_snip(hwnd: HWND, snip: &Snip, dc: HDC) {
 
         if snip.hover {
             let buttons = button_rects(hwnd);
-            let font = CreateFontW(
-                -(height(&buttons[0].1) * 3 / 7).max(1), // 0 would mean "default size"
-                0,
-                0,
-                0,
-                FW_NORMAL as i32,
-                0,
-                0,
-                0,
-                DEFAULT_CHARSET as u32,
-                OUT_DEFAULT_PRECIS as u32,
-                CLIP_DEFAULT_PRECIS as u32,
-                CLEARTYPE_QUALITY as u32,
-                DEFAULT_PITCH as u32,
-                w!("Segoe Fluent Icons"),
-            );
+            let font = create_font(height(&buttons[0].1) * 3 / 7, FW_NORMAL, w!("Segoe Fluent Icons"));
             let previous_font = SelectObject(dc, font);
             SetBkMode(dc, TRANSPARENT as i32);
             SetTextColor(dc, WHITE);
@@ -1027,6 +1069,16 @@ fn half_brightness(pixel: u32) -> u32 {
     (pixel >> 1) & 0x007F_7F7F
 }
 
+/// Windows 11 round corners and a blue border for a borderless window.
+unsafe fn round_frame(hwnd: HWND) {
+    unsafe {
+        let corner = DWMWCP_ROUND;
+        DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE as u32, (&raw const corner).cast(), size_of_val(&corner) as u32);
+        let border = ACCENT;
+        DwmSetWindowAttribute(hwnd, DWMWA_BORDER_COLOR as u32, (&raw const border).cast(), size_of_val(&border) as u32);
+    }
+}
+
 unsafe fn register_class(name: PCWSTR, proc: unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT, cursor: PCWSTR, style: WNDCLASS_STYLES) {
     unsafe {
         let class = WNDCLASSW {
@@ -1042,8 +1094,8 @@ unsafe fn register_class(name: PCWSTR, proc: unsafe extern "system" fn(HWND, u32
     }
 }
 
-/// Hands memory pages PinSnip is not using right now back to Windows while it sits idle in the
-/// tray. Windows reloads any page it needs again on the next snip.
+/// Hands memory pages PinSnip is not using right now back to Windows. Runs once nothing has
+/// happened for IDLE_MS; Windows reloads any page it needs again on the next snip.
 fn release_idle_memory() {
     unsafe { SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX) };
 }
@@ -1072,10 +1124,6 @@ unsafe fn detach<T>(hwnd: HWND) {
 
 unsafe fn scaled(hwnd: HWND, pixels: i32) -> i32 {
     pixels * unsafe { GetDpiForWindow(hwnd) } as i32 / 96
-}
-
-fn wide(text: &str) -> Vec<u16> {
-    text.encode_utf16().chain([0]).collect()
 }
 
 /// Signed x/y packed in an LPARAM (they go negative on monitors left of or above the primary).
@@ -1307,9 +1355,13 @@ mod tests {
     #[test]
     fn hotkey_labels_and_rules() {
         assert_eq!(DEFAULT_HOTKEY, 0x0006_0053);
-        assert_eq!(hotkey_label(DEFAULT_HOTKEY), "Ctrl+Shift+S");
-        assert_eq!(hotkey_label((MOD_WIN | MOD_ALT | MOD_CONTROL) << 16 | '7' as u32), "Ctrl+Alt+Win+7");
-        assert_eq!(hotkey_label(0x7B), "F12");
+        let label = |hotkey| String::from_utf16(hotkey_label(hotkey).units()).unwrap();
+        assert_eq!(label(DEFAULT_HOTKEY), "Ctrl+Shift+S");
+        assert_eq!(label((MOD_WIN | MOD_ALT | MOD_CONTROL) << 16 | '7' as u32), "Ctrl+Alt+Win+7");
+        assert_eq!(label(0x7B), "F12");
+        assert!(!label(0x21).is_empty()); // Page Up: the name comes from Windows, in its own language
+        let long = Text::new().push(&"x".repeat(500)); // too long: cut off, still null-terminated
+        assert_eq!((long.length, long.buffer[TEXT_CAPACITY - 1]), (TEXT_CAPACITY - 1, 0));
         assert!(needs_modifier('S' as u32, MOD_SHIFT)); // Shift+S is just a capital S
         assert!(!needs_modifier('S' as u32, MOD_ALT));
         assert!(!needs_modifier(0x7B, 0)); // F12 alone is fine

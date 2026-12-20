@@ -13,8 +13,8 @@
 <p align="center">
   <img alt="Windows 11" src="https://img.shields.io/badge/Windows-11-0A80F5?logo=windows11&logoColor=white">
   <img alt="Rust" src="https://img.shields.io/badge/Rust-2024-2E2E2E?logo=rust&logoColor=white">
-  <img alt="Size" src="https://img.shields.io/badge/exe-~42%20KB-0A80F5">
-  <img alt="Memory" src="https://img.shields.io/badge/idle%20RAM-under%201%20MB-0A80F5">
+  <img alt="Size" src="https://img.shields.io/badge/exe-~30%20KB-0A80F5">
+  <img alt="Memory" src="https://img.shields.io/badge/idle%20RAM-~0.1%20MB-0A80F5">
   <a href="LICENSE"><img alt="MIT License" src="https://img.shields.io/badge/license-MIT-2E2E2E"></a>
 </p>
 
@@ -38,7 +38,7 @@ PinSnip fixes exactly that. Snip the part you need, and it stays on top of the g
 - **Move and resize.** Drag anywhere to move, drag an edge to resize. The image keeps its shape.
 - **Alt+Tab ready.** Every snip shows up in Alt+Tab and the taskbar.
 - **Private by design.** Snips live only in memory. Closing a snip deletes it for good.
-- **Lightweight.** One 42 KB exe and under 1 MB of RAM while idle. No installer, no runtime, no framework.
+- **Lightweight.** One 30 KB exe and about 0.1 MB of RAM while idle. No installer, no runtime, no framework.
 
 ## Controls
 
@@ -95,7 +95,7 @@ build.rs           embeds the app icon into the exe
 assets/            logo, icon sources (SVG) and pinsnip.ico
 ```
 
-To rebuild the icon after editing the SVGs, run `assets\build-icon.ps1` (uses Microsoft Edge to render).
+To rebuild the icon after editing the SVGs, run `assets\build-icon.ps1` (uses Microsoft Edge to render), then `node assets/shrink-icon.js` to compress it.
 
 ## License
 
