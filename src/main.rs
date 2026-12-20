@@ -1,14 +1,20 @@
-#![windows_subsystem = "windows"]
+// The exe is built without Rust's standard library and without a C runtime, to stay tiny.
+// Tests still run on the normal standard library.
+#![cfg_attr(not(test), no_std, no_main)]
 //! PinSnip: press the hotkey, drag a region, and it floats on screen as its own window.
 //! The picture only ever lives in memory: closing the window frees it.
 
-use std::mem::zeroed;
-use std::ptr::{null, null_mut};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
+extern crate alloc;
+
+use alloc::{boxed::Box, string::String, vec::Vec};
+use core::arch::x86_64::{_mm_cvtss_f32, _mm_set_ss, _mm_sqrt_ss};
+use core::mem::zeroed;
+use core::ptr::{null, null_mut};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::{Dwm::*, Gdi::*};
-use windows_sys::Win32::System::{DataExchange::*, LibraryLoader::GetModuleHandleW, Memory::*, Registry::*, Threading::CreateMutexW};
+use windows_sys::Win32::System::{DataExchange::*, LibraryLoader::GetModuleHandleW, Memory::*, Registry::*, Threading::*};
 use windows_sys::Win32::UI::{HiDpi::*, Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*};
 use windows_sys::core::{PCWSTR, w};
 
@@ -24,6 +30,7 @@ const MENU_HOTKEY: usize = 3;
 const HOVER_TIMER: usize = 1;
 const HOVER_POLL_MS: u32 = 100;
 
+const DIM_STRIP_ROWS: i32 = 64;
 const MIN_SELECTION: i32 = 4;
 const MIN_SNIP_SIZE: i32 = 24;
 // Sizes in 96-dpi pixels, scaled to the monitor's dpi.
@@ -93,7 +100,7 @@ impl Image {
     }
 
     fn pixels_mut(&mut self) -> &mut [u32] {
-        unsafe { std::slice::from_raw_parts_mut(self.pixels, (self.width * self.height) as usize) }
+        unsafe { core::slice::from_raw_parts_mut(self.pixels, (self.width * self.height) as usize) }
     }
 }
 
@@ -110,7 +117,6 @@ impl Drop for Image {
 /// Fullscreen frozen copy of the desktop the user drags a selection on.
 struct Overlay {
     frame: Image,
-    dimmed: Image, // `frame` darkened once up front, so painting is plain copies
     origin: POINT,
     anchor: Option<POINT>,
     cursor: POINT,
@@ -142,6 +148,74 @@ enum Button {
     Close,
 }
 
+/// All memory comes straight from the Windows process heap.
+#[cfg(not(test))]
+struct ProcessHeap;
+
+#[cfg(not(test))]
+#[global_allocator]
+static HEAP: ProcessHeap = ProcessHeap;
+
+// shortcut: ignores layout.align(), the heap aligns to 16 bytes, upgrade if a type ever needs more.
+#[cfg(not(test))]
+unsafe impl core::alloc::GlobalAlloc for ProcessHeap {
+    unsafe fn alloc(&self, layout: core::alloc::Layout) -> *mut u8 {
+        unsafe { HeapAlloc(GetProcessHeap(), 0, layout.size()).cast() }
+    }
+
+    unsafe fn dealloc(&self, pointer: *mut u8, _: core::alloc::Layout) {
+        unsafe { HeapFree(GetProcessHeap(), 0, pointer.cast()) };
+    }
+
+    unsafe fn realloc(&self, pointer: *mut u8, _: core::alloc::Layout, new_size: usize) -> *mut u8 {
+        unsafe { HeapReAlloc(GetProcessHeap(), 0, pointer.cast(), new_size).cast() }
+    }
+}
+
+#[cfg(not(test))]
+#[panic_handler]
+fn panic(_: &core::panic::PanicInfo) -> ! {
+    unsafe { ExitProcess(1) }
+}
+
+/// The linker expects this symbol in any exe that uses floating point; the C runtime normally supplies it.
+#[cfg(not(test))]
+#[unsafe(no_mangle)]
+static _fltused: i32 = 0;
+
+/// The compiler turns copies into calls to memcpy; the C runtime normally supplies it.
+// shortcut: only memcpy, the one such call the release exe makes; if the linker ever reports
+// memset, memmove or memcmp as unresolved, add it here the same way.
+#[cfg(not(test))]
+#[unsafe(no_mangle)]
+unsafe extern "C" fn memcpy(destination: *mut u8, source: *const u8, count: usize) -> *mut u8 {
+    unsafe {
+        core::arch::asm!("rep movsb", inout("rcx") count => _, inout("rdi") destination => _, inout("rsi") source => _, options(nostack, preserves_flags));
+    }
+    destination
+}
+
+/// Linker options for the exe, read by link.exe from this section: no console window, start at
+/// `entry`, and no C runtime libraries. Kept here instead of build.rs so the tests link normally.
+#[cfg(not(any(test, debug_assertions)))]
+#[used]
+#[unsafe(link_section = ".drectve")]
+static LINKER_OPTIONS: [u8; 47] = *b" /SUBSYSTEM:WINDOWS /ENTRY:entry /NODEFAULTLIB ";
+
+/// Debug builds keep unoptimized code that still calls into the C runtime, so they link it.
+#[cfg(all(not(test), debug_assertions))]
+#[used]
+#[unsafe(link_section = ".drectve")]
+static LINKER_OPTIONS: [u8; 72] = *b" /SUBSYSTEM:WINDOWS /ENTRY:entry /DEFAULTLIB:vcruntime /DEFAULTLIB:ucrt ";
+
+/// Where Windows starts the exe.
+#[cfg(not(test))]
+#[unsafe(no_mangle)]
+extern "system" fn entry() -> ! {
+    main();
+    unsafe { ExitProcess(0) }
+}
+
 fn main() {
     unsafe {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
@@ -161,13 +235,14 @@ fn main() {
         HOTKEY.store(load_hotkey(), Relaxed);
         add_tray_icon(main);
         if !register_hotkey(main, HOTKEY.load(Relaxed)) {
-            let text = wide(&format!(
-                "{} is already used by another app.\n\nRight-click the PinSnip tray icon and choose Change hotkey.",
-                hotkey_label(HOTKEY.load(Relaxed))
-            ));
+            let text = wide(
+                &(hotkey_label(HOTKEY.load(Relaxed))
+                    + " is already used by another app.\n\nRight-click the PinSnip tray icon and choose Change hotkey."),
+            );
             MessageBoxW(null_mut(), text.as_ptr(), w!("PinSnip"), MB_ICONWARNING);
         }
 
+        release_idle_memory();
         let mut msg: MSG = zeroed();
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
             TranslateMessage(&msg);
@@ -222,7 +297,7 @@ unsafe fn update_tray_tip(main: HWND) {
 }
 
 fn set_tray_tip(data: &mut NOTIFYICONDATAW) {
-    let tip = wide(&format!("PinSnip ({})", hotkey_label(HOTKEY.load(Relaxed))));
+    let tip = wide(&(String::from("PinSnip (") + &hotkey_label(HOTKEY.load(Relaxed)) + ")"));
     data.szTip[..tip.len()].copy_from_slice(&tip);
 }
 
@@ -230,7 +305,7 @@ unsafe fn show_tray_menu(main: HWND) {
     unsafe {
         let menu = CreatePopupMenu();
         AppendMenuW(menu, MF_STRING, MENU_SNIP, w!("Snip"));
-        let change = wide(&format!("Change hotkey ({})...", hotkey_label(HOTKEY.load(Relaxed))));
+        let change = wide(&(String::from("Change hotkey (") + &hotkey_label(HOTKEY.load(Relaxed)) + ")..."));
         AppendMenuW(menu, MF_STRING, MENU_HOTKEY, change.as_ptr());
         AppendMenuW(menu, MF_SEPARATOR, 0, null());
         AppendMenuW(menu, MF_STRING, MENU_QUIT, w!("Quit"));
@@ -284,8 +359,16 @@ fn modifier_prefix(modifiers: u32) -> String {
 
 fn key_name(virtual_key: u32) -> String {
     match virtual_key {
-        0x30..=0x39 | 0x41..=0x5A => char::from(virtual_key as u8).to_string(), // digits and letters
-        0x70..=0x87 => format!("F{}", virtual_key - 0x6F),
+        0x30..=0x39 | 0x41..=0x5A => String::from(char::from(virtual_key as u8)), // digits and letters
+        0x70..=0x87 => {
+            let number = (virtual_key - 0x6F) as u8; // F1 to F24
+            let mut name = String::from("F");
+            if number >= 10 {
+                name.push(char::from(b'0' + number / 10));
+            }
+            name.push(char::from(b'0' + number % 10));
+            name
+        }
         _ => {
             // Navigation keys share scan codes with the number pad: the extended bit tells them apart.
             let extended = matches!(virtual_key, 0x21..=0x28 | 0x2C..=0x2E | 0x6F | 0x90);
@@ -471,15 +554,10 @@ unsafe fn start_snip() {
         let previous_foreground = GetForegroundWindow();
         let origin = POINT { x: GetSystemMetrics(SM_XVIRTUALSCREEN), y: GetSystemMetrics(SM_YVIRTUALSCREEN) };
         let (width, height) = (GetSystemMetrics(SM_CXVIRTUALSCREEN), GetSystemMetrics(SM_CYVIRTUALSCREEN));
-        let mut frame = Image::new(width, height);
+        let frame = Image::new(width, height);
         let screen = GetDC(null_mut());
         BitBlt(frame.dc, 0, 0, width, height, screen, origin.x, origin.y, SRCCOPY | CAPTUREBLT);
         ReleaseDC(null_mut(), screen);
-        GdiFlush(); // the capture must land in memory before the pixels are read below
-        let mut dimmed = Image::new(width, height);
-        for (out, pixel) in dimmed.pixels_mut().iter_mut().zip(frame.pixels_mut().iter()) {
-            *out = half_brightness(*pixel);
-        }
 
         let overlay = CreateWindowExW(
             WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
@@ -495,7 +573,7 @@ unsafe fn start_snip() {
             instance(),
             null(),
         );
-        attach(overlay, Overlay { frame, dimmed, origin, anchor: None, cursor: POINT::default(), previous_foreground });
+        attach(overlay, Overlay { frame, origin, anchor: None, cursor: POINT::default(), previous_foreground });
         ShowWindow(overlay, SW_SHOW);
         SetForegroundWindow(overlay);
     }
@@ -545,6 +623,7 @@ unsafe extern "system" fn overlay_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                 }
                 detach::<Overlay>(hwnd);
                 OVERLAY_OPEN.store(false, Relaxed);
+                release_idle_memory();
             }
             _ => return DefWindowProcW(hwnd, msg, wparam, lparam),
         }
@@ -569,8 +648,9 @@ unsafe fn paint_buffered(hwnd: HWND, draw: impl FnOnce(HDC)) {
     }
 }
 
-/// Bright selection from `frame`, dimmed surround from `dimmed`. The two never overlap,
+/// Bright selection and dimmed surround, both from `frame`. The two never overlap,
 /// so painting straight to the window does not flicker and needs no back buffer.
+/// The dim is made a strip of rows at a time, so no second full-screen copy is ever held.
 unsafe fn paint_overlay(hwnd: HWND, overlay: &Overlay) {
     unsafe {
         let mut paint: PAINTSTRUCT = zeroed();
@@ -584,7 +664,18 @@ unsafe fn paint_overlay(hwnd: HWND, overlay: &Overlay) {
             DeleteObject(brush);
             ExcludeClipRect(dc, selection.left, selection.top, selection.right, selection.bottom);
         }
-        BitBlt(dc, area.left, area.top, width(&area), height(&area), overlay.dimmed.dc, area.left, area.top, SRCCOPY);
+        if width(&area) > 0 && height(&area) > 0 {
+            let mut strip = Image::new(width(&area), height(&area).min(DIM_STRIP_ROWS));
+            for top in (area.top..area.bottom).step_by(DIM_STRIP_ROWS as usize) {
+                let rows = (area.bottom - top).min(DIM_STRIP_ROWS);
+                BitBlt(strip.dc, 0, 0, strip.width, rows, overlay.frame.dc, area.left, top, SRCCOPY);
+                GdiFlush(); // pixels must be in memory before they are read, and the last strip sent before overwriting
+                for pixel in strip.pixels_mut() {
+                    *pixel = half_brightness(*pixel);
+                }
+                BitBlt(dc, area.left, top, strip.width, rows, strip.dc, 0, 0, SRCCOPY);
+            }
+        }
         EndPaint(hwnd, &paint);
     }
 }
@@ -747,7 +838,10 @@ unsafe extern "system" fn snip_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
                 place_shadow(hwnd, true); // spread and offset scale with dpi
                 InvalidateRect(hwnd, null(), 0);
             }
-            WM_NCDESTROY => detach::<Snip>(hwnd),
+            WM_NCDESTROY => {
+                detach::<Snip>(hwnd);
+                release_idle_memory();
+            }
             _ => return DefWindowProcW(hwnd, msg, wparam, lparam),
         }
         0
@@ -894,7 +988,7 @@ unsafe fn invalidate_buttons(hwnd: HWND) {
 unsafe fn copy_to_clipboard(owner: HWND, image: &Image) -> bool {
     unsafe {
         let header_size = size_of::<BITMAPINFOHEADER>();
-        let pixels = std::slice::from_raw_parts(image.pixels, (image.width * image.height) as usize);
+        let pixels = core::slice::from_raw_parts(image.pixels, (image.width * image.height) as usize);
         let memory = GlobalAlloc(GMEM_MOVEABLE, header_size + size_of_val(pixels));
         if memory.is_null() {
             return false;
@@ -910,7 +1004,7 @@ unsafe fn copy_to_clipboard(owner: HWND, image: &Image) -> bool {
             ..zeroed()
         };
         data.cast::<BITMAPINFOHEADER>().write(header);
-        let out = std::slice::from_raw_parts_mut(data.add(header_size).cast::<u32>(), pixels.len());
+        let out = core::slice::from_raw_parts_mut(data.add(header_size).cast::<u32>(), pixels.len());
         to_bottom_up_opaque(pixels, image.width as usize, out);
         GlobalUnlock(memory);
 
@@ -946,6 +1040,12 @@ unsafe fn register_class(name: PCWSTR, proc: unsafe extern "system" fn(HWND, u32
         };
         RegisterClassW(&class);
     }
+}
+
+/// Hands memory pages PinSnip is not using right now back to Windows while it sits idle in the
+/// tray. Windows reloads any page it needs again on the next snip.
+fn release_idle_memory() {
+    unsafe { SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX) };
 }
 
 fn instance() -> HINSTANCE {
@@ -1047,11 +1147,21 @@ fn keep_aspect(edge: u32, bounds: RECT, image_width: i32, image_height: i32, min
     result
 }
 
+// Without the standard library there is no f32::hypot or f32::round.
+fn hypot(x: f32, y: f32) -> f32 {
+    unsafe { _mm_cvtss_f32(_mm_sqrt_ss(_mm_set_ss(x * x + y * y))) }
+}
+
+/// Nearest whole number, for values that are never negative.
+fn round(value: f32) -> u32 {
+    (value + 0.5) as u32
+}
+
 /// Premultiplied BGRA pixel of a disc filling a `size` square: `fill` at `fill_alpha`,
 /// a 1 px white rim, and a 1 px anti-aliased edge.
 fn disc_pixel(x: i32, y: i32, size: i32, fill: COLORREF, fill_alpha: u8) -> u32 {
     let radius = size as f32 / 2.0;
-    let distance = (x as f32 + 0.5 - radius).hypot(y as f32 + 0.5 - radius);
+    let distance = hypot(x as f32 + 0.5 - radius, y as f32 + 0.5 - radius);
     let inside = (radius - distance).clamp(0.0, 1.0);
     let rim = inside - (radius - 1.0 - distance).clamp(0.0, 1.0);
     let fill_coverage = fill_alpha as f32 / 255.0 * inside;
@@ -1059,10 +1169,10 @@ fn disc_pixel(x: i32, y: i32, size: i32, fill: COLORREF, fill_alpha: u8) -> u32 
     let alpha = rim_coverage + fill_coverage * (1.0 - rim_coverage);
     let channel = |shift: u32| {
         let fill_channel = ((fill >> shift) & 0xFF) as f32;
-        (255.0 * rim_coverage + fill_channel * fill_coverage * (1.0 - rim_coverage)).round() as u32
+        round(255.0 * rim_coverage + fill_channel * fill_coverage * (1.0 - rim_coverage))
     };
     // COLORREF is 0x00BBGGRR, the DIB pixel is 0xAARRGGBB.
-    ((alpha * 255.0).round() as u32) << 24 | channel(0) << 16 | channel(8) << 8 | channel(16)
+    round(alpha * 255.0) << 24 | channel(0) << 16 | channel(8) << 8 | channel(16)
 }
 
 /// Premultiplied black pixel of a soft shadow around a `snip_width` x `snip_height` rounded
@@ -1074,9 +1184,9 @@ fn shadow_pixel(x: i32, y: i32, snip_width: i32, snip_height: i32, spread: i32, 
     // Signed distance to the rounded rectangle: negative inside, positive outside.
     let dx = (x as f32 + 0.5 - spread as f32 - half_width).abs() - (half_width - radius);
     let dy = (y as f32 + 0.5 - spread as f32 - half_height).abs() - (half_height - radius);
-    let distance = dx.max(0.0).hypot(dy.max(0.0)) + dx.max(dy).min(0.0) - radius;
+    let distance = hypot(dx.max(0.0), dy.max(0.0)) + dx.max(dy).min(0.0) - radius;
     let fade = 1.0 - (distance / spread as f32).clamp(0.0, 1.0);
-    ((SHADOW_ALPHA * fade * fade * 255.0).round() as u32) << 24
+    round(SHADOW_ALPHA * fade * fade * 255.0) << 24
 }
 
 /// Copies top-down rows into `out` bottom-up, alpha forced opaque: a screen grab leaves
