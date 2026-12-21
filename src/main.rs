@@ -4,18 +4,15 @@
 //! PinSnip: press the hotkey, drag a region, and it floats on screen as its own window.
 //! The picture only ever lives in memory: closing the window frees it.
 
-extern crate alloc;
-
-use alloc::boxed::Box;
 use core::arch::x86_64::{_mm_cvtss_f32, _mm_set_ss, _mm_sqrt_ss};
 use core::mem::zeroed;
 use core::ptr::{null, null_mut};
-use core::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
+use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::{Dwm::*, Gdi::*};
-use windows_sys::Win32::System::{DataExchange::*, LibraryLoader::GetModuleHandleW, Memory::*, Registry::*, Threading::*};
-use windows_sys::Win32::UI::{HiDpi::*, Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*};
+use windows_sys::Win32::System::{DataExchange::*, Memory::*, Registry::*, Threading::*};
+use windows_sys::Win32::UI::{HiDpi::*, Input::{Ime::ImmDisableIME, KeyboardAndMouse::*}, Shell::*, WindowsAndMessaging::*};
 use windows_sys::core::{PCWSTR, w};
 
 // A hotkey is packed as modifiers << 16 | virtual key, the form saved in the registry.
@@ -34,6 +31,7 @@ const HOVER_POLL_MS: u32 = 100;
 
 const DIM_STRIP_ROWS: i32 = 64;
 const TEXT_CAPACITY: usize = 160; // UTF-16 units; the longest message is about 130
+const TIP_CAPACITY: usize = 128; // fixed size of a tray tooltip
 const MIN_SELECTION: i32 = 4;
 const MIN_SNIP_SIZE: i32 = 24;
 // Sizes in 96-dpi pixels, scaled to the monitor's dpi.
@@ -65,17 +63,17 @@ const PICKER_WIDTH: i32 = 380; // hotkey picker, 96-dpi px
 const PICKER_HEIGHT: i32 = 150;
 const BUTTON_ALPHA: u8 = 190;
 const BUTTON_HOT_ALPHA: u8 = 235;
+/// Blend by the alpha of each pixel, with colours already multiplied by it.
+const PREMULTIPLIED: BLENDFUNCTION = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: 255, AlphaFormat: AC_SRC_ALPHA as u8 };
 // Soft shadow under each snip, sizes in 96-dpi pixels. Radius matches Windows 11 round corners.
 const SHADOW_SPREAD: i32 = 16;
 const SHADOW_OFFSET: i32 = 4; // light from above: shadow sits a little lower
 const SHADOW_ALPHA: f32 = 0.35;
 const CORNER_RADIUS: i32 = 8;
 
-static OVERLAY_OPEN: AtomicBool = AtomicBool::new(false);
-static HOTKEY: AtomicU32 = AtomicU32::new(DEFAULT_HOTKEY);
-static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
+static HOTKEY: AtomicU32 = AtomicU32::new(0); // set by load_hotkey at startup; starting at 0 keeps it out of the exe file
 
-/// 32bpp top-down bitmap selected into its own memory DC.
+/// Bitmap selected into its own memory DC.
 struct Image {
     dc: HDC,
     bitmap: HBITMAP,
@@ -86,25 +84,35 @@ struct Image {
 }
 
 impl Image {
-    fn new(width: i32, height: i32) -> Image {
+    /// 32-bit canvas with an alpha channel, for drawing pixel by pixel.
+    fn canvas(width: i32, height: i32) -> Image {
+        Image::new(width, height, &bitmap_header(width, -height, 32)) // negative height = top-down rows
+    }
+
+    /// 24-bit picture of the screen: no alpha channel, so a quarter less memory than a canvas.
+    fn picture(width: i32, height: i32) -> Image {
+        Image::new(width, height, &bitmap_header(width, height, 24))
+    }
+
+    fn new(width: i32, height: i32, header: &BITMAPINFOHEADER) -> Image {
         unsafe {
-            let mut info: BITMAPINFO = zeroed();
-            info.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
-            info.bmiHeader.biWidth = width;
-            info.bmiHeader.biHeight = -height; // negative height = top-down rows
-            info.bmiHeader.biPlanes = 1;
-            info.bmiHeader.biBitCount = 32;
             let dc = CreateCompatibleDC(null_mut());
             let mut bits = null_mut();
-            let bitmap = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
+            let bitmap = CreateDIBSection(dc, (&raw const *header).cast(), DIB_RGB_COLORS, &mut bits, null_mut(), 0);
             let previous = SelectObject(dc, bitmap);
             Image { dc, bitmap, previous, pixels: bits.cast(), width, height }
         }
     }
 
+    /// Every pixel of a canvas, row by row from the top.
     fn pixels_mut(&mut self) -> &mut [u32] {
         unsafe { core::slice::from_raw_parts_mut(self.pixels, (self.width * self.height) as usize) }
     }
+}
+
+fn bitmap_header(width: i32, height: i32, bits: u16) -> BITMAPINFOHEADER {
+    let size = size_of::<BITMAPINFOHEADER>() as u32;
+    BITMAPINFOHEADER { biSize: size, biWidth: width, biHeight: height, biPlanes: 1, biBitCount: bits, ..Default::default() }
 }
 
 impl Drop for Image {
@@ -149,30 +157,6 @@ enum Button {
     Copy,
     Pin,
     Close,
-}
-
-/// All memory comes straight from the Windows process heap.
-#[cfg(not(test))]
-struct ProcessHeap;
-
-#[cfg(not(test))]
-#[global_allocator]
-static HEAP: ProcessHeap = ProcessHeap;
-
-// shortcut: ignores layout.align(), the heap aligns to 16 bytes, upgrade if a type ever needs more.
-#[cfg(not(test))]
-unsafe impl core::alloc::GlobalAlloc for ProcessHeap {
-    unsafe fn alloc(&self, layout: core::alloc::Layout) -> *mut u8 {
-        unsafe { HeapAlloc(GetProcessHeap(), 0, layout.size()).cast() }
-    }
-
-    unsafe fn dealloc(&self, pointer: *mut u8, _: core::alloc::Layout) {
-        unsafe { HeapFree(GetProcessHeap(), 0, pointer.cast()) };
-    }
-
-    unsafe fn realloc(&self, pointer: *mut u8, _: core::alloc::Layout, new_size: usize) -> *mut u8 {
-        unsafe { HeapReAlloc(GetProcessHeap(), 0, pointer.cast(), new_size).cast() }
-    }
 }
 
 #[cfg(not(test))]
@@ -231,12 +215,12 @@ extern "system" fn entry() -> ! {
 
 fn main() {
     unsafe {
+        ImmDisableIME(u32::MAX); // PinSnip takes no typed text: keeps Windows' text input DLLs from loading
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         CreateMutexW(null(), 0, w!("PinSnip.SingleInstance"));
         if GetLastError() == ERROR_ALREADY_EXISTS {
             return;
         }
-        TASKBAR_CREATED.store(RegisterWindowMessageW(w!("TaskbarCreated")), Relaxed);
         register_class(w!("PinSnipMain"), main_proc, IDC_ARROW, 0);
         register_class(w!("PinSnipOverlay"), overlay_proc, IDC_CROSS, 0);
         register_class(w!("PinSnipWindow"), snip_proc, IDC_ARROW, CS_HREDRAW | CS_VREDRAW);
@@ -244,13 +228,12 @@ fn main() {
         register_class(w!("PinSnipHotkey"), picker_proc, IDC_ARROW, 0);
 
         // Never shown: owns the hotkey and the tray icon.
-        let main = CreateWindowExW(0, w!("PinSnipMain"), w!("PinSnip"), 0, 0, 0, 0, 0, null_mut(), null_mut(), instance(), null());
+        let main = create_window(0, w!("PinSnipMain"), POINT::default(), 0, 0, null_mut());
         HOTKEY.store(load_hotkey(), Relaxed);
-        add_tray_icon(main);
+        update_tray_icon(main, NIM_ADD);
         if !register_hotkey(main, HOTKEY.load(Relaxed)) {
-            let text = hotkey_label(HOTKEY.load(Relaxed))
-                .push(" is already used by another app.\n\nRight-click the PinSnip tray icon and choose Change hotkey.");
-            MessageBoxW(null_mut(), text.as_ptr(), w!("PinSnip"), MB_ICONWARNING);
+            let advice = " is already used by another app.\n\nRight-click the PinSnip tray icon and choose Change hotkey.";
+            MessageBoxW(null_mut(), hotkey_text("", HOTKEY.load(Relaxed), advice).buffer.as_ptr(), w!("PinSnip"), MB_ICONWARNING);
         }
 
         SetTimer(main, IDLE_TIMER, IDLE_MS, None);
@@ -280,57 +263,39 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
                 WM_RBUTTONUP => show_tray_menu(hwnd),
                 _ => {}
             },
-            _ if msg == TASKBAR_CREATED.load(Relaxed) => add_tray_icon(hwnd), // Explorer restarted
+            _ if msg == RegisterWindowMessageW(w!("TaskbarCreated")) => update_tray_icon(hwnd, NIM_ADD), // Explorer restarted
             _ => return DefWindowProcW(hwnd, msg, wparam, lparam),
         }
         0
     }
 }
 
-fn tray_icon_data(main: HWND) -> NOTIFYICONDATAW {
-    let mut data: NOTIFYICONDATAW = unsafe { zeroed() };
-    data.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
-    data.hWnd = main;
-    data.uID = 1;
-    data
-}
-
-unsafe fn add_tray_icon(main: HWND) {
+/// Adds, changes or removes (NIM_*) the tray icon, with the current hotkey in its tooltip.
+unsafe fn update_tray_icon(main: HWND, action: NOTIFY_ICON_MESSAGE) {
     unsafe {
-        let mut data = tray_icon_data(main);
+        let mut data: NOTIFYICONDATAW = zeroed();
+        data.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
+        data.hWnd = main;
+        data.uID = 1;
         data.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
         data.uCallbackMessage = WM_TRAY;
         // Small-icon size picks the hand-tuned 16-24 px image instead of a shrunk 32 px one.
-        let (icon_width, icon_height) = (GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON));
-        data.hIcon = LoadImageW(instance(), APP_ICON, IMAGE_ICON, icon_width, icon_height, 0);
-        set_tray_tip(&mut data);
-        Shell_NotifyIconW(NIM_ADD, &data);
+        data.hIcon = LoadImageW(instance(), APP_ICON, IMAGE_ICON, GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), 0);
+        let tip = hotkey_text("PinSnip (", HOTKEY.load(Relaxed), ")");
+        data.szTip.copy_from_slice(&tip.buffer[..TIP_CAPACITY]);
+        Shell_NotifyIconW(action, &data);
+        DestroyIcon(data.hIcon); // the taskbar keeps its own copy
     }
-}
-
-/// Shows the current hotkey in the tray icon's tooltip.
-unsafe fn update_tray_tip(main: HWND) {
-    let mut data = tray_icon_data(main);
-    data.uFlags = NIF_TIP;
-    set_tray_tip(&mut data);
-    unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) };
-}
-
-fn set_tray_tip(data: &mut NOTIFYICONDATAW) {
-    let tip = Text::new().push("PinSnip (").append(&hotkey_label(HOTKEY.load(Relaxed))).push(")");
-    data.szTip[..tip.length].copy_from_slice(tip.units());
 }
 
 unsafe fn show_tray_menu(main: HWND) {
     unsafe {
         let menu = CreatePopupMenu();
         AppendMenuW(menu, MF_STRING, MENU_SNIP, w!("Snip"));
-        let change = Text::new().push("Change hotkey (").append(&hotkey_label(HOTKEY.load(Relaxed))).push(")...");
-        AppendMenuW(menu, MF_STRING, MENU_HOTKEY, change.as_ptr());
+        AppendMenuW(menu, MF_STRING, MENU_HOTKEY, hotkey_text("Change hotkey (", HOTKEY.load(Relaxed), ")...").buffer.as_ptr());
         AppendMenuW(menu, MF_SEPARATOR, 0, null());
         AppendMenuW(menu, MF_STRING, MENU_QUIT, w!("Quit"));
-        let mut cursor = POINT::default();
-        GetCursorPos(&mut cursor);
+        let cursor = cursor_position();
         SetForegroundWindow(main); // lets the menu close when clicking elsewhere
         let choice = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, cursor.x, cursor.y, 0, main, null());
         DestroyMenu(menu);
@@ -338,7 +303,7 @@ unsafe fn show_tray_menu(main: HWND) {
             MENU_SNIP => start_snip(),
             MENU_HOTKEY => open_hotkey_picker(main),
             MENU_QUIT => {
-                Shell_NotifyIconW(NIM_DELETE, &tray_icon_data(main));
+                update_tray_icon(main, NIM_DELETE);
                 PostQuitMessage(0);
             }
             _ => {}
@@ -365,99 +330,73 @@ fn save_hotkey(hotkey: u32) {
 
 /// A short piece of UI text as null-terminated UTF-16 in a fixed buffer, the form Windows takes.
 /// Text that does not fit is cut off.
-#[derive(Clone, Copy)]
 struct Text {
     buffer: [u16; TEXT_CAPACITY],
     length: usize, // without the null at the end
 }
 
 impl Text {
-    fn new() -> Text {
-        Text { buffer: [0; TEXT_CAPACITY], length: 0 }
+    /// Appends `text`, which must be plain ASCII like all of PinSnip's own wording.
+    fn push(&mut self, text: &str) {
+        text.bytes().for_each(|byte| self.push_byte(byte));
     }
 
-    fn units(&self) -> &[u16] {
-        &self.buffer[..self.length]
-    }
-
-    fn as_ptr(&self) -> PCWSTR {
-        self.buffer.as_ptr()
-    }
-
-    fn push_unit(mut self, unit: u16) -> Text {
+    fn push_byte(&mut self, byte: u8) {
         if self.length < TEXT_CAPACITY - 1 {
-            self.buffer[self.length] = unit;
+            self.buffer[self.length] = byte as u16;
             self.length += 1;
         }
-        self
-    }
-
-    /// Appends `text`, which must be plain ASCII like all of PinSnip's own wording.
-    fn push(mut self, text: &str) -> Text {
-        for byte in text.bytes() {
-            self = self.push_unit(byte as u16);
-        }
-        self
-    }
-
-    fn append(mut self, other: &Text) -> Text {
-        for &unit in other.units() {
-            self = self.push_unit(unit);
-        }
-        self
-    }
-
-    /// Appends the name of a key: "S", "F12", or what Windows calls it ("Page Up").
-    fn push_key_name(mut self, virtual_key: u32) -> Text {
-        match virtual_key {
-            0x30..=0x39 | 0x41..=0x5A => self.push_unit(virtual_key as u16), // digits and letters
-            0x70..=0x87 => {
-                let number = (virtual_key - 0x6F) as u16; // F1 to F24
-                self = self.push("F");
-                if number >= 10 {
-                    self = self.push_unit('0' as u16 + number / 10);
-                }
-                self.push_unit('0' as u16 + number % 10)
-            }
-            _ => {
-                // Navigation keys share scan codes with the number pad: the extended bit tells them apart.
-                let extended = matches!(virtual_key, 0x21..=0x28 | 0x2C..=0x2E | 0x6F | 0x90);
-                let scan_code = unsafe { MapVirtualKeyW(virtual_key, MAPVK_VK_TO_VSC) };
-                let room = &mut self.buffer[self.length..];
-                let length = unsafe { GetKeyNameTextW((scan_code << 16 | (extended as u32) << 24) as i32, room.as_mut_ptr(), room.len() as i32) };
-                self.length += length.max(0) as usize;
-                self
-            }
-        }
     }
 }
 
-/// "Ctrl+Shift+S" for a packed hotkey.
-fn hotkey_label(hotkey: u32) -> Text {
-    modifier_prefix(hotkey >> 16).push_key_name(hotkey & 0xFFFF)
-}
-
-/// "Ctrl+Alt+Shift+Win+" for the modifiers that are set.
-fn modifier_prefix(modifiers: u32) -> Text {
-    let mut prefix = Text::new();
+/// A packed hotkey as "Ctrl+Shift+S", with `before` and `after` around it.
+/// With key 0 only the modifiers are named: "Ctrl+Shift+".
+fn hotkey_text(before: &str, hotkey: u32, after: &str) -> Text {
+    let mut text = Text { buffer: [0; TEXT_CAPACITY], length: 0 };
+    text.push(before);
     for (flag, name) in [(MOD_CONTROL, "Ctrl+"), (MOD_ALT, "Alt+"), (MOD_SHIFT, "Shift+"), (MOD_WIN, "Win+")] {
-        if modifiers & flag != 0 {
-            prefix = prefix.push(name);
+        if hotkey >> 16 & flag != 0 {
+            text.push(name);
         }
     }
-    prefix
+    let virtual_key = hotkey & 0xFFFF;
+    if matches!(virtual_key, 0x30..=0x39 | 0x41..=0x5A) {
+        text.push_byte(virtual_key as u8); // digits and letters are their own character
+    } else if matches!(virtual_key, 0x70..=0x87) {
+        let number = virtual_key as u8 - 0x6F; // F1 to F24: Windows has no names above F12
+        text.push("F");
+        if number >= 10 {
+            text.push_byte(b'0' + number / 10);
+        }
+        text.push_byte(b'0' + number % 10);
+    } else {
+        // Navigation keys share scan codes with the number pad: the extended bit tells them apart.
+        let extended = matches!(virtual_key, 0x21..=0x28 | 0x2C..=0x2E | 0x6F | 0x90);
+        let scan_code = unsafe { MapVirtualKeyW(virtual_key, MAPVK_VK_TO_VSC) };
+        let room = &mut text.buffer[text.length..];
+        text.length += unsafe { GetKeyNameTextW((scan_code << 16 | (extended as u32) << 24) as i32, room.as_mut_ptr(), room.len() as i32) } as usize;
+    }
+    text.push(after);
+    text
 }
 
 /// Modifier keys held down right now, as RegisterHotKey flags.
 unsafe fn held_modifiers() -> u32 {
-    let down = |key: VIRTUAL_KEY| unsafe { GetKeyState(key as i32) } < 0;
     let mut modifiers = 0;
     for (key, flag) in [(VK_CONTROL, MOD_CONTROL), (VK_MENU, MOD_ALT), (VK_SHIFT, MOD_SHIFT), (VK_LWIN, MOD_WIN), (VK_RWIN, MOD_WIN)] {
-        if down(key) {
+        if unsafe { GetKeyState(key as i32) } < 0 {
             modifiers |= flag;
         }
     }
     modifiers
+}
+
+/// What the picker shows between key presses: the held modifiers, or the current hotkey.
+fn held_text() -> Text {
+    match unsafe { held_modifiers() } {
+        0 => hotkey_text("", HOTKEY.load(Relaxed), ""),
+        modifiers => hotkey_text("", modifiers << 16, "..."),
+    }
 }
 
 /// Whether a key can be a hotkey on its own (F-keys, Print Screen, Pause) or needs Ctrl, Alt or
@@ -474,8 +413,9 @@ fn is_modifier_key(virtual_key: u32) -> bool {
 /// Small window that waits for the new hotkey to be pressed.
 struct HotkeyPicker {
     main: HWND,
-    shown: Text,                 // the combination on display
-    error: Option<&'static str>, // replaces the hint after a rejected combination
+    shown: Text, // the combination on display
+    hint: &'static str,
+    hint_color: COLORREF,
     saved: bool,
 }
 
@@ -489,31 +429,17 @@ unsafe fn open_hotkey_picker(main: HWND) {
             return;
         }
         UnregisterHotKey(main, 1);
-        let mut cursor = POINT::default();
-        GetCursorPos(&mut cursor);
-        let monitor = MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST);
+        let cursor = cursor_position();
         let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..zeroed() };
-        GetMonitorInfoW(monitor, &mut info);
-        let (mut dpi, mut unused) = (96, 96);
-        GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi, &mut unused);
-        let (picker_width, picker_height) = (PICKER_WIDTH * dpi as i32 / 96, PICKER_HEIGHT * dpi as i32 / 96);
-        let work = info.rcWork;
-        let hwnd = CreateWindowExW(
-            WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
-            w!("PinSnipHotkey"),
-            w!("PinSnip hotkey"),
-            WS_POPUP,
-            work.left + (width(&work) - picker_width) / 2,
-            work.top + (height(&work) - picker_height) / 2,
-            picker_width,
-            picker_height,
-            null_mut(),
-            null_mut(),
-            instance(),
-            null(),
-        );
+        GetMonitorInfoW(MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST), &mut info);
+        // Created at the cursor first: that gives the window the dpi of its monitor to scale by.
+        let hwnd = create_window(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, w!("PinSnipHotkey"), cursor, 0, 0, null_mut());
+        let (picker_width, picker_height, work) = (scaled(hwnd, PICKER_WIDTH), scaled(hwnd, PICKER_HEIGHT), info.rcWork);
+        let (left, top) = (work.left + (width(&work) - picker_width) / 2, work.top + (height(&work) - picker_height) / 2);
+        SetWindowPos(hwnd, null_mut(), left, top, picker_width, picker_height, SWP_NOZORDER | SWP_NOACTIVATE);
         round_frame(hwnd);
-        attach(hwnd, HotkeyPicker { main, shown: hotkey_label(HOTKEY.load(Relaxed)), error: None, saved: false });
+        let hint = "Hold Ctrl, Alt or Win and press a key. Esc cancels.";
+        attach(hwnd, HotkeyPicker { main, shown: held_text(), hint, hint_color: HINT_GRAY, saved: false });
         ShowWindow(hwnd, SW_SHOW);
         SetForegroundWindow(hwnd);
     }
@@ -526,13 +452,11 @@ unsafe extern "system" fn picker_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
         };
         match msg {
             WM_PAINT => paint_buffered(hwnd, |dc| draw_picker(hwnd, picker, dc)),
-            WM_ERASEBKGND => return 1,
             // SYSKEYDOWN carries Alt combinations. Print Screen only ever sends a key-up.
             WM_KEYDOWN | WM_SYSKEYDOWN => picker_key(hwnd, picker, wparam as u32),
             WM_KEYUP | WM_SYSKEYUP if wparam == VK_SNAPSHOT as usize => picker_key(hwnd, picker, wparam as u32),
             WM_KEYUP | WM_SYSKEYUP => {
-                let modifiers = held_modifiers();
-                picker.shown = if modifiers == 0 { hotkey_label(HOTKEY.load(Relaxed)) } else { modifier_prefix(modifiers).push("...") };
+                picker.shown = held_text();
                 InvalidateRect(hwnd, null(), 0);
             }
             WM_ACTIVATE if wparam & 0xFFFF == WA_INACTIVE as usize => {
@@ -558,21 +482,22 @@ unsafe fn picker_key(hwnd: HWND, picker: &mut HotkeyPicker, virtual_key: u32) {
             return;
         }
         if is_modifier_key(virtual_key) {
-            picker.shown = modifier_prefix(modifiers).push("...");
+            picker.shown = held_text();
         } else {
             let hotkey = modifiers << 16 | virtual_key;
-            picker.shown = hotkey_label(hotkey);
+            picker.shown = hotkey_text("", hotkey, "");
+            picker.hint_color = ERROR_RED;
             if needs_modifier(virtual_key, modifiers) {
-                picker.error = Some("Hold Ctrl, Alt or Win with that key.");
+                picker.hint = "Hold Ctrl, Alt or Win with that key.";
             } else if register_hotkey(picker.main, hotkey) {
                 HOTKEY.store(hotkey, Relaxed);
                 save_hotkey(hotkey);
-                update_tray_tip(picker.main);
+                update_tray_icon(picker.main, NIM_MODIFY);
                 picker.saved = true;
                 DestroyWindow(hwnd);
                 return;
             } else {
-                picker.error = Some("Already used by another app. Try another.");
+                picker.hint = "Already used by another app. Try another.";
             }
         }
         InvalidateRect(hwnd, null(), 0);
@@ -581,28 +506,23 @@ unsafe fn picker_key(hwnd: HWND, picker: &mut HotkeyPicker, virtual_key: u32) {
 
 unsafe fn draw_picker(hwnd: HWND, picker: &HotkeyPicker, dc: HDC) {
     unsafe {
-        let mut client = RECT::default();
-        GetClientRect(hwnd, &mut client);
+        let client = client_rect(hwnd);
         let background = CreateSolidBrush(PICKER_BACKGROUND);
         FillRect(dc, &client, background);
         DeleteObject(background);
         SetBkMode(dc, TRANSPARENT as i32);
 
-        let (hint, hint_color) = match picker.error {
-            Some(error) => (error, ERROR_RED),
-            None => ("Hold Ctrl, Alt or Win and press a key. Esc cancels.", HINT_GRAY),
-        };
         // Title, combination and hint, in rows of 96-dpi px.
         for (text, top, bottom, size, weight, color) in [
-            (Text::new().push("Press a new shortcut for PinSnip"), 18, 46, 15, FW_SEMIBOLD, WHITE),
-            (picker.shown, 50, 100, 28, FW_SEMIBOLD, BRAND_BLUE),
-            (Text::new().push(hint), 104, 132, 12, FW_NORMAL, hint_color),
+            (&hotkey_text("Press a new shortcut for PinSnip", 0, ""), 18, 46, 15, FW_SEMIBOLD, WHITE),
+            (&picker.shown, 50, 100, 28, FW_SEMIBOLD, BRAND_BLUE),
+            (&hotkey_text(picker.hint, 0, ""), 104, 132, 12, FW_NORMAL, picker.hint_color),
         ] {
             let font = create_font(scaled(hwnd, size), weight, w!("Segoe UI"));
             let previous_font = SelectObject(dc, font);
             SetTextColor(dc, color);
             let mut row = RECT { left: 0, top: scaled(hwnd, top), right: client.right, bottom: scaled(hwnd, bottom) };
-            DrawTextW(dc, text.as_ptr(), -1, &mut row, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            DrawTextW(dc, text.buffer.as_ptr(), text.length as i32, &mut row, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
             SelectObject(dc, previous_font);
             DeleteObject(font);
         }
@@ -611,32 +531,19 @@ unsafe fn draw_picker(hwnd: HWND, picker: &HotkeyPicker, dc: HDC) {
 
 /// Freezes the whole virtual screen (all monitors) and opens the selection overlay on it.
 unsafe fn start_snip() {
-    if OVERLAY_OPEN.swap(true, Relaxed) {
-        return;
-    }
     unsafe {
+        if !FindWindowW(w!("PinSnipOverlay"), null()).is_null() {
+            return;
+        }
         let previous_foreground = GetForegroundWindow();
         let origin = POINT { x: GetSystemMetrics(SM_XVIRTUALSCREEN), y: GetSystemMetrics(SM_YVIRTUALSCREEN) };
         let (width, height) = (GetSystemMetrics(SM_CXVIRTUALSCREEN), GetSystemMetrics(SM_CYVIRTUALSCREEN));
-        let frame = Image::new(width, height);
+        let frame = Image::picture(width, height);
         let screen = GetDC(null_mut());
         BitBlt(frame.dc, 0, 0, width, height, screen, origin.x, origin.y, SRCCOPY | CAPTUREBLT);
         ReleaseDC(null_mut(), screen);
 
-        let overlay = CreateWindowExW(
-            WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
-            w!("PinSnipOverlay"),
-            w!("PinSnip"),
-            WS_POPUP,
-            origin.x,
-            origin.y,
-            width,
-            height,
-            null_mut(),
-            null_mut(),
-            instance(),
-            null(),
-        );
+        let overlay = create_window(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, w!("PinSnipOverlay"), origin, width, height, null_mut());
         attach(overlay, Overlay { frame, origin, anchor: None, cursor: POINT::default(), previous_foreground });
         ShowWindow(overlay, SW_SHOW);
         SetForegroundWindow(overlay);
@@ -650,7 +557,6 @@ unsafe extern "system" fn overlay_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
         };
         match msg {
             WM_PAINT => paint_overlay(hwnd, overlay),
-            WM_ERASEBKGND => return 1,
             WM_LBUTTONDOWN => {
                 overlay.anchor = Some(point(lparam));
                 overlay.cursor = point(lparam);
@@ -686,7 +592,6 @@ unsafe extern "system" fn overlay_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                     SetForegroundWindow(overlay.previous_foreground);
                 }
                 detach::<Overlay>(hwnd);
-                OVERLAY_OPEN.store(false, Relaxed);
             }
             _ => return DefWindowProcW(hwnd, msg, wparam, lparam),
         }
@@ -702,7 +607,7 @@ unsafe fn paint_buffered(hwnd: HWND, draw: impl FnOnce(HDC)) {
         let mut paint: PAINTSTRUCT = zeroed();
         let dc = BeginPaint(hwnd, &mut paint);
         let area = paint.rcPaint;
-        let buffer = Image::new(width(&area), height(&area));
+        let buffer = Image::canvas(width(&area), height(&area));
         SetViewportOrgEx(buffer.dc, -area.left, -area.top, null_mut());
         draw(buffer.dc);
         SetViewportOrgEx(buffer.dc, 0, 0, null_mut());
@@ -728,7 +633,7 @@ unsafe fn paint_overlay(hwnd: HWND, overlay: &Overlay) {
             ExcludeClipRect(dc, selection.left, selection.top, selection.right, selection.bottom);
         }
         if width(&area) > 0 && height(&area) > 0 {
-            let mut strip = Image::new(width(&area), height(&area).min(DIM_STRIP_ROWS));
+            let mut strip = Image::canvas(width(&area), height(&area).min(DIM_STRIP_ROWS));
             for top in (area.top..area.bottom).step_by(DIM_STRIP_ROWS as usize) {
                 let rows = (area.bottom - top).min(DIM_STRIP_ROWS);
                 BitBlt(strip.dc, 0, 0, strip.width, rows, overlay.frame.dc, area.left, top, SRCCOPY);
@@ -746,40 +651,16 @@ unsafe fn paint_overlay(hwnd: HWND, overlay: &Overlay) {
 /// Copies `selection` out of the frozen frame into a new window placed exactly where it was.
 unsafe fn open_snip(overlay: &Overlay, selection: RECT) {
     unsafe {
-        let image = Image::new(width(&selection), height(&selection));
+        let image = Image::picture(width(&selection), height(&selection));
         BitBlt(image.dc, 0, 0, image.width, image.height, overlay.frame.dc, selection.left, selection.top, SRCCOPY);
 
         // The shadow owns the snip: an owned window always sits right above its owner,
         // and pinning, z-order and closing on the owner carry over to the snip.
-        let shadow = CreateWindowExW(
-            WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE,
-            w!("PinSnipShadow"),
-            w!("PinSnip"),
-            WS_POPUP,
-            0,
-            0,
-            0,
-            0,
-            null_mut(),
-            null_mut(),
-            instance(),
-            null(),
-        );
+        let shadow_style = WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE;
+        let shadow = create_window(shadow_style, w!("PinSnipShadow"), POINT::default(), 0, 0, null_mut());
+        let position = POINT { x: overlay.origin.x + selection.left, y: overlay.origin.y + selection.top };
         // APPWINDOW: an owned window is left out of Alt+Tab (and the taskbar) without it.
-        let hwnd = CreateWindowExW(
-            WS_EX_TOPMOST | WS_EX_APPWINDOW,
-            w!("PinSnipWindow"),
-            w!("PinSnip"),
-            WS_POPUP,
-            overlay.origin.x + selection.left,
-            overlay.origin.y + selection.top,
-            image.width,
-            image.height,
-            shadow,
-            null_mut(),
-            instance(),
-            null(),
-        );
+        let hwnd = create_window(WS_EX_TOPMOST | WS_EX_APPWINDOW, w!("PinSnipWindow"), position, image.width, image.height, shadow);
         round_frame(hwnd);
         attach(hwnd, Snip { image, pinned: true, hover: false, hot: None, copied: false });
         place_shadow(hwnd, true);
@@ -802,7 +683,7 @@ unsafe fn place_shadow(snip: HWND, redraw: bool) {
         }
 
         let (snip_width, snip_height) = (width(&bounds), height(&bounds));
-        let mut bitmap = Image::new(snip_width + 2 * spread, snip_height + 2 * spread);
+        let mut bitmap = Image::canvas(snip_width + 2 * spread, snip_height + 2 * spread);
         let bitmap_width = bitmap.width;
         let radius = scaled(snip, CORNER_RADIUS);
         // Inside the snip, away from its rounded corners, the shadow is flat: skip the maths there.
@@ -813,8 +694,7 @@ unsafe fn place_shadow(snip: HWND, redraw: bool) {
             *pixel = if contains(&flat, POINT { x, y }) { full } else { shadow_pixel(x, y, snip_width, snip_height, spread, radius) };
         }
         let size = SIZE { cx: bitmap.width, cy: bitmap.height };
-        let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: 255, AlphaFormat: AC_SRC_ALPHA as u8 };
-        UpdateLayeredWindow(shadow, null_mut(), &position, &size, bitmap.dc, &POINT::default(), 0, &blend, ULW_ALPHA);
+        UpdateLayeredWindow(shadow, null_mut(), &position, &size, bitmap.dc, &POINT::default(), 0, &PREMULTIPLIED, ULW_ALPHA);
     }
 }
 
@@ -825,7 +705,6 @@ unsafe extern "system" fn snip_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
         };
         match msg {
             WM_PAINT => paint_buffered(hwnd, |dc| draw_snip(hwnd, snip, dc)),
-            WM_ERASEBKGND => return 1,
             WM_NCHITTEST => return snip_hit_test(hwnd, lparam) as LRESULT,
             // Sent on every mouse move over the window, edges and drag area included.
             WM_SETCURSOR => {
@@ -844,11 +723,9 @@ unsafe extern "system" fn snip_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
                 return DefWindowProcW(hwnd, msg, wparam, lparam);
             }
             WM_TIMER => {
-                let mut cursor = POINT::default();
                 let mut bounds = RECT::default();
-                GetCursorPos(&mut cursor);
                 GetWindowRect(hwnd, &mut bounds);
-                if !contains(&bounds, cursor) {
+                if !contains(&bounds, cursor_position()) {
                     snip.hover = false;
                     snip.hot = None;
                     snip.copied = false;
@@ -907,8 +784,7 @@ unsafe extern "system" fn snip_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
 
 unsafe fn draw_snip(hwnd: HWND, snip: &Snip, dc: HDC) {
     unsafe {
-        let mut client = RECT::default();
-        GetClientRect(hwnd, &mut client);
+        let client = client_rect(hwnd);
         let image = &snip.image;
         if client.right == image.width && client.bottom == image.height {
             BitBlt(dc, 0, 0, image.width, image.height, image.dc, 0, 0, SRCCOPY);
@@ -925,20 +801,18 @@ unsafe fn draw_snip(hwnd: HWND, snip: &Snip, dc: HDC) {
             SetBkMode(dc, TRANSPARENT as i32);
             SetTextColor(dc, WHITE);
             for (button, mut rect) in buttons {
-                let glyph = match button {
-                    Button::Copy if snip.copied => GLYPH_COPIED,
-                    Button::Copy => GLYPH_COPY,
-                    Button::Pin if snip.pinned => GLYPH_PINNED,
-                    Button::Pin => GLYPH_PIN,
-                    Button::Close => GLYPH_CLOSE,
+                let (glyph, active) = match button {
+                    Button::Copy if snip.copied => (GLYPH_COPIED, true),
+                    Button::Copy => (GLYPH_COPY, false),
+                    Button::Pin if snip.pinned => (GLYPH_PINNED, true),
+                    Button::Pin => (GLYPH_PIN, false),
+                    Button::Close => (GLYPH_CLOSE, false),
                 };
-                let hot = snip.hot == Some(button);
-                let (fill, alpha) = match button {
-                    Button::Close if hot => (CLOSE_HOT_FILL, BUTTON_HOT_ALPHA),
-                    Button::Copy if snip.copied => (ACCENT, BUTTON_HOT_ALPHA),
-                    Button::Pin if snip.pinned => (ACCENT, BUTTON_HOT_ALPHA),
-                    _ if hot => (BUTTON_HOT_FILL, BUTTON_HOT_ALPHA),
-                    _ => (BUTTON_FILL, BUTTON_ALPHA),
+                let (fill, alpha) = match snip.hot == Some(button) {
+                    _ if active => (ACCENT, BUTTON_HOT_ALPHA),
+                    true if button == Button::Close => (CLOSE_HOT_FILL, BUTTON_HOT_ALPHA),
+                    true => (BUTTON_HOT_FILL, BUTTON_HOT_ALPHA),
+                    false => (BUTTON_FILL, BUTTON_ALPHA),
                 };
                 draw_disc(dc, &rect, fill, alpha);
                 DrawTextW(dc, &glyph, 1, &mut rect, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
@@ -950,24 +824,8 @@ unsafe fn draw_snip(hwnd: HWND, snip: &Snip, dc: HDC) {
 }
 
 unsafe fn create_font(pixel_height: i32, weight: u32, face: PCWSTR) -> HFONT {
-    unsafe {
-        CreateFontW(
-            -pixel_height.max(1), // 0 would mean "default size"
-            0,
-            0,
-            0,
-            weight as i32,
-            0,
-            0,
-            0,
-            DEFAULT_CHARSET as u32,
-            OUT_DEFAULT_PRECIS as u32,
-            CLIP_DEFAULT_PRECIS as u32,
-            CLEARTYPE_QUALITY as u32,
-            DEFAULT_PITCH as u32,
-            face,
-        )
-    }
+    let (height, charset, quality) = (-pixel_height.max(1), DEFAULT_CHARSET as u32, CLEARTYPE_QUALITY as u32); // height 0 would mean "default size"
+    unsafe { CreateFontW(height, 0, 0, 0, weight as i32, 0, 0, 0, charset, 0, 0, quality, 0, face) }
 }
 
 unsafe fn snip_hit_test(hwnd: HWND, lparam: LPARAM) -> u32 {
@@ -977,8 +835,7 @@ unsafe fn snip_hit_test(hwnd: HWND, lparam: LPARAM) -> u32 {
         if button_at(hwnd, cursor).is_some() {
             return HTCLIENT;
         }
-        let mut client = RECT::default();
-        GetClientRect(hwnd, &mut client);
+        let client = client_rect(hwnd);
         hit_zone(cursor, client.right, client.bottom, scaled(hwnd, RESIZE_BORDER))
     }
 }
@@ -986,8 +843,7 @@ unsafe fn snip_hit_test(hwnd: HWND, lparam: LPARAM) -> u32 {
 /// Copy, pin and close buttons, left to right in the top-right corner.
 unsafe fn button_rects(hwnd: HWND) -> [(Button, RECT); 3] {
     unsafe {
-        let mut client = RECT::default();
-        GetClientRect(hwnd, &mut client);
+        let client = client_rect(hwnd);
         let [copy, pin, close] =
             button_layout(client.right, client.bottom, scaled(hwnd, BUTTON_SIZE), scaled(hwnd, BUTTON_MARGIN), scaled(hwnd, BUTTON_GAP));
         [(Button::Copy, copy), (Button::Pin, pin), (Button::Close, close)]
@@ -1001,8 +857,7 @@ unsafe fn button_at(hwnd: HWND, client_point: POINT) -> Option<Button> {
 
 unsafe fn button_under_cursor(hwnd: HWND) -> Option<Button> {
     unsafe {
-        let mut cursor = POINT::default();
-        GetCursorPos(&mut cursor);
+        let mut cursor = cursor_position();
         ScreenToClient(hwnd, &mut cursor);
         button_at(hwnd, cursor)
     }
@@ -1011,12 +866,11 @@ unsafe fn button_under_cursor(hwnd: HWND) -> Option<Button> {
 /// Blends an anti-aliased, faintly rimmed disc filling `area` onto `dc`.
 unsafe fn draw_disc(dc: HDC, area: &RECT, fill: COLORREF, alpha: u8) {
     let size = width(area);
-    let mut disc = Image::new(size, size);
+    let mut disc = Image::canvas(size, size);
     for (index, pixel) in disc.pixels_mut().iter_mut().enumerate() {
         *pixel = disc_pixel(index as i32 % size, index as i32 / size, size, fill, alpha);
     }
-    let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: 255, AlphaFormat: AC_SRC_ALPHA as u8 };
-    unsafe { AlphaBlend(dc, area.left, area.top, size, size, disc.dc, 0, 0, size, size, blend) };
+    unsafe { GdiAlphaBlend(dc, area.left, area.top, size, size, disc.dc, 0, 0, size, size, PREMULTIPLIED) };
 }
 
 unsafe fn invalidate_buttons(hwnd: HWND) {
@@ -1026,37 +880,32 @@ unsafe fn invalidate_buttons(hwnd: HWND) {
     }
 }
 
-/// Puts the snip on the clipboard as a CF_DIB. Returns false if another app holds the clipboard.
+/// The snip as a CF_DIB: a header followed by the pixels, exactly how a picture is already stored.
+unsafe fn copy_to_memory(image: &Image) -> Option<HGLOBAL> {
+    unsafe {
+        let pixel_bytes = ((image.width * 3 + 3) & !3) * image.height; // rows are padded to 4 bytes
+        let memory = GlobalAlloc(GMEM_MOVEABLE, size_of::<BITMAPINFOHEADER>() + pixel_bytes as usize);
+        if memory.is_null() {
+            return None;
+        }
+        let header = GlobalLock(memory).cast::<BITMAPINFOHEADER>();
+        header.write(bitmap_header(image.width, image.height, 24));
+        header.add(1).cast::<u8>().copy_from_nonoverlapping(image.pixels.cast(), pixel_bytes as usize);
+        GlobalUnlock(memory);
+        Some(memory)
+    }
+}
+
+/// Puts the snip on the clipboard. Returns false if another app holds the clipboard.
 unsafe fn copy_to_clipboard(owner: HWND, image: &Image) -> bool {
     unsafe {
-        let header_size = size_of::<BITMAPINFOHEADER>();
-        let pixels = core::slice::from_raw_parts(image.pixels, (image.width * image.height) as usize);
-        let memory = GlobalAlloc(GMEM_MOVEABLE, header_size + size_of_val(pixels));
-        if memory.is_null() {
-            return false;
+        let Some(memory) = copy_to_memory(image) else { return false };
+        let mut copied = false;
+        if OpenClipboard(owner) != 0 {
+            EmptyClipboard();
+            copied = !SetClipboardData(CF_DIB, memory).is_null(); // clipboard owns memory on success
+            CloseClipboard();
         }
-        let data = GlobalLock(memory).cast::<u8>();
-        let header = BITMAPINFOHEADER {
-            biSize: header_size as u32,
-            biWidth: image.width,
-            biHeight: image.height, // positive = bottom-up, the layout every app reads
-            biPlanes: 1,
-            biBitCount: 32,
-            biCompression: BI_RGB,
-            ..zeroed()
-        };
-        data.cast::<BITMAPINFOHEADER>().write(header);
-        let out = core::slice::from_raw_parts_mut(data.add(header_size).cast::<u32>(), pixels.len());
-        to_bottom_up_opaque(pixels, image.width as usize, out);
-        GlobalUnlock(memory);
-
-        if OpenClipboard(owner) == 0 {
-            GlobalFree(memory);
-            return false;
-        }
-        EmptyClipboard();
-        let copied = !SetClipboardData(CF_DIB, memory).is_null(); // clipboard owns memory on success
-        CloseClipboard();
         if !copied {
             GlobalFree(memory);
         }
@@ -1077,6 +926,11 @@ unsafe fn round_frame(hwnd: HWND) {
         let border = ACCENT;
         DwmSetWindowAttribute(hwnd, DWMWA_BORDER_COLOR as u32, (&raw const border).cast(), size_of_val(&border) as u32);
     }
+}
+
+/// A hidden, borderless PinSnip window; `owner` may be null.
+unsafe fn create_window(style: WINDOW_EX_STYLE, class: PCWSTR, position: POINT, width: i32, height: i32, owner: HWND) -> HWND {
+    unsafe { CreateWindowExW(style, class, w!("PinSnip"), WS_POPUP, position.x, position.y, width, height, owner, null_mut(), instance(), null()) }
 }
 
 unsafe fn register_class(name: PCWSTR, proc: unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT, cursor: PCWSTR, style: WNDCLASS_STYLES) {
@@ -1100,13 +954,34 @@ fn release_idle_memory() {
     unsafe { SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX) };
 }
 
+/// The running exe, for loading its icon and owning its windows: the linker puts __ImageBase at its start.
 fn instance() -> HINSTANCE {
-    unsafe { GetModuleHandleW(null()) }
+    unsafe extern "C" {
+        static __ImageBase: u8;
+    }
+    (&raw const __ImageBase).cast_mut().cast()
 }
 
-// Per-window state lives in a Box owned by the window, freed on WM_NCDESTROY.
+fn cursor_position() -> POINT {
+    let mut cursor = POINT::default();
+    unsafe { GetCursorPos(&mut cursor) };
+    cursor
+}
+
+/// The window's inside, always starting at (0, 0).
+unsafe fn client_rect(hwnd: HWND) -> RECT {
+    let mut client = RECT::default();
+    unsafe { GetClientRect(hwnd, &mut client) };
+    client
+}
+
+// Per-window state lives on the process heap, owned by the window and freed on WM_NCDESTROY.
 unsafe fn attach<T>(hwnd: HWND, value: T) {
-    unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(Box::new(value)) as isize) };
+    unsafe {
+        let memory = HeapAlloc(GetProcessHeap(), HEAP_GENERATE_EXCEPTIONS, size_of::<T>()).cast::<T>();
+        memory.write(value);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, memory as isize);
+    }
 }
 
 unsafe fn state<'a, T>(hwnd: HWND) -> Option<&'a mut T> {
@@ -1117,7 +992,8 @@ unsafe fn detach<T>(hwnd: HWND) {
     unsafe {
         let value = SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) as *mut T;
         if !value.is_null() {
-            drop(Box::from_raw(value));
+            value.drop_in_place();
+            HeapFree(GetProcessHeap(), 0, value.cast());
         }
     }
 }
@@ -1237,33 +1113,13 @@ fn shadow_pixel(x: i32, y: i32, snip_width: i32, snip_height: i32, spread: i32, 
     round(SHADOW_ALPHA * fade * fade * 255.0) << 24
 }
 
-/// Copies top-down rows into `out` bottom-up, alpha forced opaque: a screen grab leaves
-/// alpha at 0, which some paste targets read as fully transparent.
-fn to_bottom_up_opaque(pixels: &[u32], width: usize, out: &mut [u32]) {
-    for (out_row, row) in out.chunks_exact_mut(width).zip(pixels.chunks_exact(width).rev()) {
-        for (out_pixel, pixel) in out_row.iter_mut().zip(row) {
-            *out_pixel = pixel | 0xFF00_0000;
-        }
-    }
-}
-
 /// Resize zone for a point inside a borderless window; everything else drags the window.
 fn hit_zone(p: POINT, window_width: i32, window_height: i32, border: i32) -> u32 {
-    let left = p.x < border;
-    let right = p.x >= window_width - border;
-    let top = p.y < border;
-    let bottom = p.y >= window_height - border;
-    match (left, right, top, bottom) {
-        (true, _, true, _) => HTTOPLEFT,
-        (_, true, true, _) => HTTOPRIGHT,
-        (true, _, _, true) => HTBOTTOMLEFT,
-        (_, true, _, true) => HTBOTTOMRIGHT,
-        (true, _, _, _) => HTLEFT,
-        (_, true, _, _) => HTRIGHT,
-        (_, _, true, _) => HTTOP,
-        (_, _, _, true) => HTBOTTOM,
-        _ => HTCAPTION,
-    }
+    let edge = |near: bool, far: bool| if near { 1 } else if far { 2 } else { 0 };
+    let column = edge(p.x < border, p.x >= window_width - border);
+    let row = edge(p.y < border, p.y >= window_height - border);
+    // Windows numbers the zones left to right, then top to bottom: HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT...
+    if (column, row) == (0, 0) { HTCAPTION } else { HTLEFT - 1 + 3 * row + column }
 }
 
 #[cfg(test)]
@@ -1355,12 +1211,16 @@ mod tests {
     #[test]
     fn hotkey_labels_and_rules() {
         assert_eq!(DEFAULT_HOTKEY, 0x0006_0053);
-        let label = |hotkey| String::from_utf16(hotkey_label(hotkey).units()).unwrap();
+        let string = |text: Text| String::from_utf16(&text.buffer[..text.length]).unwrap();
+        let label = |hotkey| string(hotkey_text("", hotkey, ""));
         assert_eq!(label(DEFAULT_HOTKEY), "Ctrl+Shift+S");
         assert_eq!(label((MOD_WIN | MOD_ALT | MOD_CONTROL) << 16 | '7' as u32), "Ctrl+Alt+Win+7");
-        assert_eq!(label(0x7B), "F12");
+        for number in 1..=24 {
+            assert_eq!(label(0x6F + number), format!("F{number}"));
+        }
+        assert_eq!(string(hotkey_text("Keys (", (MOD_CONTROL | MOD_SHIFT) << 16, "...)")), "Keys (Ctrl+Shift+...)"); // no key yet
         assert!(!label(0x21).is_empty()); // Page Up: the name comes from Windows, in its own language
-        let long = Text::new().push(&"x".repeat(500)); // too long: cut off, still null-terminated
+        let long = hotkey_text(&"x".repeat(500), 0, "more"); // too long: cut off, still null-terminated
         assert_eq!((long.length, long.buffer[TEXT_CAPACITY - 1]), (TEXT_CAPACITY - 1, 0));
         assert!(needs_modifier('S' as u32, MOD_SHIFT)); // Shift+S is just a capital S
         assert!(!needs_modifier('S' as u32, MOD_ALT));
@@ -1370,10 +1230,20 @@ mod tests {
     }
 
     #[test]
-    fn clipboard_rows_flipped_and_opaque() {
-        let mut out = [0; 4];
-        to_bottom_up_opaque(&[1, 2, 3, 4], 2, &mut out);
-        assert_eq!(out, [0xFF00_0003, 0xFF00_0004, 0xFF00_0001, 0xFF00_0002]);
+    fn copied_snip_pastes_with_the_same_pixels() {
+        unsafe {
+            let image = Image::picture(3, 2); // 9-byte rows: checks the padding too
+            for (x, y, color) in [(0, 0, 0x0000_00FF), (2, 0, 0x0012_3456), (1, 1, 0x00AB_CDEF)] {
+                SetPixel(image.dc, x, y, color);
+            }
+            GdiFlush();
+            assert!(copy_to_memory(&image).is_some_and(|memory| {
+                let header = GlobalLock(memory).cast::<BITMAPINFOHEADER>();
+                let pasted = Image::canvas(3, 2);
+                SetDIBitsToDevice(pasted.dc, 0, 0, 3, 2, 0, 0, 0, 2, header.add(1).cast(), header.cast(), DIB_RGB_COLORS);
+                (0..6).all(|i| GetPixel(pasted.dc, i % 3, i / 3) == GetPixel(image.dc, i % 3, i / 3)) && GetPixel(pasted.dc, 2, 0) == 0x0012_3456
+            }));
+        }
     }
 
     #[test]
