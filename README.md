@@ -97,6 +97,10 @@ assets/            logo, icon sources (SVG) and pinsnip.ico
 
 To rebuild the icon after editing the SVGs, run `assets\build-icon.ps1` (uses Microsoft Edge to render), then `node assets/shrink-icon.js` to compress it.
 
+## Status
+
+PinSnip is feature-complete. It does what I built it for, so I am not planning new features. Bugs still get fixed: [open an issue](https://github.com/M41G/PinSnip/issues/new/choose) if something breaks.
+
 ## License
 
 [MIT](LICENSE) © M41G
