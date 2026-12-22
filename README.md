@@ -84,7 +84,7 @@ PinSnip is a single Rust file on raw Win32 and GDI through [`windows-sys`](https
 
 - One `BitBlt` copies the whole desktop, all monitors, into memory when you press the hotkey.
 - Your selection is cropped into its own bitmap, and the full-screen copy is freed right away.
-- Each snip is a borderless window with rounded corners and a soft shadow drawn by PinSnip itself.
+- Each snip is a borderless window with rounded corners and a soft shadow drawn by PinSnip itself. Only the ring of shadow you can see exists, as four thin strips around the snip, so a large snip costs little more memory than its own picture.
 - Closing a snip frees its bitmap. Nothing is written to disk at any point.
 
 ## Project layout

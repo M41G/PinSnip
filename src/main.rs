@@ -224,7 +224,6 @@ fn main() {
         register_class(w!("PinSnipMain"), main_proc, IDC_ARROW, 0);
         register_class(w!("PinSnipOverlay"), overlay_proc, IDC_CROSS, 0);
         register_class(w!("PinSnipWindow"), snip_proc, IDC_ARROW, CS_HREDRAW | CS_VREDRAW);
-        register_class(w!("PinSnipShadow"), DefWindowProcW, IDC_ARROW, 0);
         register_class(w!("PinSnipHotkey"), picker_proc, IDC_ARROW, 0);
 
         // Never shown: owns the hotkey and the tray icon.
@@ -373,8 +372,9 @@ fn hotkey_text(before: &str, hotkey: u32, after: &str) -> Text {
         // Navigation keys share scan codes with the number pad: the extended bit tells them apart.
         let extended = matches!(virtual_key, 0x21..=0x28 | 0x2C..=0x2E | 0x6F | 0x90);
         let scan_code = unsafe { MapVirtualKeyW(virtual_key, MAPVK_VK_TO_VSC) };
-        let room = &mut text.buffer[text.length..];
-        text.length += unsafe { GetKeyNameTextW((scan_code << 16 | (extended as u32) << 24) as i32, room.as_mut_ptr(), room.len() as i32) } as usize;
+        // push_byte keeps length below the capacity, so the rest of the buffer is free room.
+        let (room, room_length) = unsafe { (text.buffer.as_mut_ptr().add(text.length), (TEXT_CAPACITY - text.length) as i32) };
+        text.length += unsafe { GetKeyNameTextW((scan_code << 16 | (extended as u32) << 24) as i32, room, room_length) } as usize;
     }
     text.push(after);
     text
@@ -654,47 +654,66 @@ unsafe fn open_snip(overlay: &Overlay, selection: RECT) {
         let image = Image::picture(width(&selection), height(&selection));
         BitBlt(image.dc, 0, 0, image.width, image.height, overlay.frame.dc, selection.left, selection.top, SRCCOPY);
 
-        // The shadow owns the snip: an owned window always sits right above its owner,
-        // and pinning, z-order and closing on the owner carry over to the snip.
+        // Four shadow strips own each other in a chain that ends in the snip: an owned window
+        // always sits right above its owner, and pinning, z-order and closing on the first
+        // strip carry over to everything it owns. They are only ever drawn through
+        // UpdateLayeredWindow, so Windows' own "Static" class does: no class to register.
         let shadow_style = WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE;
-        let shadow = create_window(shadow_style, w!("PinSnipShadow"), POINT::default(), 0, 0, null_mut());
+        let mut owner = null_mut();
+        for _ in 0..4 {
+            owner = create_window(shadow_style, w!("Static"), POINT::default(), 0, 0, owner);
+        }
         let position = POINT { x: overlay.origin.x + selection.left, y: overlay.origin.y + selection.top };
         // APPWINDOW: an owned window is left out of Alt+Tab (and the taskbar) without it.
-        let hwnd = create_window(WS_EX_TOPMOST | WS_EX_APPWINDOW, w!("PinSnipWindow"), position, image.width, image.height, shadow);
+        let hwnd = create_window(WS_EX_TOPMOST | WS_EX_APPWINDOW, w!("PinSnipWindow"), position, image.width, image.height, owner);
         round_frame(hwnd);
         attach(hwnd, Snip { image, pinned: true, hover: false, hot: None, copied: false });
         place_shadow(hwnd, true);
-        ShowWindow(shadow, SW_SHOWNOACTIVATE);
         ShowWindow(hwnd, SW_SHOWNOACTIVATE); // focus goes back to the snipped app instead
     }
 }
 
-/// Moves the snip's shadow window under it; `redraw` rebuilds the shadow for a new size.
+/// Moves the snip's shadow under it; `redraw` rebuilds the shadow for a new size.
+/// The snip hides all of the shadow but a ring around it, so only that ring exists:
+/// four strip windows, a fraction of the memory of one full-size surface.
 unsafe fn place_shadow(snip: HWND, redraw: bool) {
     unsafe {
-        let shadow = GetWindow(snip, GW_OWNER);
         let spread = scaled(snip, SHADOW_SPREAD);
+        let offset = scaled(snip, SHADOW_OFFSET);
+        let radius = scaled(snip, CORNER_RADIUS);
         let mut bounds = RECT::default();
         GetWindowRect(snip, &mut bounds);
-        let position = POINT { x: bounds.left - spread, y: bounds.top - spread + scaled(snip, SHADOW_OFFSET) };
-        if !redraw {
-            SetWindowPos(shadow, null_mut(), position.x, position.y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
-            return;
-        }
-
         let (snip_width, snip_height) = (width(&bounds), height(&bounds));
-        let mut bitmap = Image::canvas(snip_width + 2 * spread, snip_height + 2 * spread);
-        let bitmap_width = bitmap.width;
-        let radius = scaled(snip, CORNER_RADIUS);
-        // Inside the snip, away from its rounded corners, the shadow is flat: skip the maths there.
-        let full = shadow_pixel(spread + snip_width / 2, spread + snip_height / 2, snip_width, snip_height, spread, radius);
-        let flat = RECT { left: spread + radius, top: spread + radius, right: spread + snip_width - radius, bottom: spread + snip_height - radius };
-        for (index, pixel) in bitmap.pixels_mut().iter_mut().enumerate() {
-            let (x, y) = (index as i32 % bitmap_width, index as i32 / bitmap_width);
-            *pixel = if contains(&flat, POINT { x, y }) { full } else { shadow_pixel(x, y, snip_width, snip_height, spread, radius) };
+        let (right, bottom) = (snip_width + 2 * spread, snip_height + 2 * spread);
+        // Top and bottom strips reach behind the snip's round corners; the sides keep a row.
+        let edge = (spread + radius + offset).min((bottom - 1) / 2);
+        let strips = [
+            RECT { left: 0, top: 0, right, bottom: edge },
+            RECT { left: 0, top: bottom - edge, right, bottom },
+            RECT { left: 0, top: edge, right: spread, bottom: bottom - edge },
+            RECT { left: right - spread, top: edge, right, bottom: bottom - edge },
+        ];
+        let mut strip = snip;
+        for area in strips {
+            strip = GetWindow(strip, GW_OWNER);
+            let position = POINT { x: bounds.left - spread + area.left, y: bounds.top - spread + offset + area.top };
+            if !redraw {
+                SetWindowPos(strip, null_mut(), position.x, position.y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+                continue;
+            }
+            let mut bitmap = Image::canvas(width(&area), height(&area));
+            let (mut x, mut y) = (area.left, area.top);
+            for pixel in bitmap.pixels_mut() {
+                *pixel = shadow_pixel(x, y, snip_width, snip_height, spread, radius);
+                x += 1;
+                if x == area.right {
+                    (x, y) = (area.left, y + 1);
+                }
+            }
+            let size = SIZE { cx: bitmap.width, cy: bitmap.height };
+            UpdateLayeredWindow(strip, null_mut(), &position, &size, bitmap.dc, &POINT::default(), 0, &PREMULTIPLIED, ULW_ALPHA);
+            ShowWindow(strip, SW_SHOWNOACTIVATE);
         }
-        let size = SIZE { cx: bitmap.width, cy: bitmap.height };
-        UpdateLayeredWindow(shadow, null_mut(), &position, &size, bitmap.dc, &POINT::default(), 0, &PREMULTIPLIED, ULW_ALPHA);
     }
 }
 
@@ -754,22 +773,20 @@ unsafe extern "system" fn snip_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
                     snip.copied = copy_to_clipboard(hwnd, &snip.image);
                     invalidate_buttons(hwnd);
                 }
-                Some(Button::Close) => {
-                    DestroyWindow(GetWindow(hwnd, GW_OWNER)); // takes the snip with it
-                }
+                Some(Button::Close) => return snip_proc(hwnd, WM_CLOSE, 0, 0),
                 Some(Button::Pin) => {
                     snip.pinned = !snip.pinned;
                     let order = if snip.pinned { HWND_TOPMOST } else { HWND_NOTOPMOST };
-                    // Set on the owner: topmost changes carry over to the snip it owns.
-                    SetWindowPos(GetWindow(hwnd, GW_OWNER), order, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                    // Set on the first shadow strip: topmost changes carry over to all it owns.
+                    SetWindowPos(GetAncestor(hwnd, GA_ROOTOWNER), order, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
                     invalidate_buttons(hwnd);
                 }
                 None => {}
             },
-            // Alt+F4 and the taskbar's "Close window": close through the owner like the X button,
-            // or the shadow window is left behind.
+            // The X button, Alt+F4 and the taskbar's "Close window": destroying the first shadow
+            // strip takes everything it owns with it, the snip included.
             WM_CLOSE => {
-                DestroyWindow(GetWindow(hwnd, GW_OWNER));
+                DestroyWindow(GetAncestor(hwnd, GA_ROOTOWNER));
             }
             WM_DPICHANGED => {
                 place_shadow(hwnd, true); // spread and offset scale with dpi
@@ -867,8 +884,13 @@ unsafe fn button_under_cursor(hwnd: HWND) -> Option<Button> {
 unsafe fn draw_disc(dc: HDC, area: &RECT, fill: COLORREF, alpha: u8) {
     let size = width(area);
     let mut disc = Image::canvas(size, size);
-    for (index, pixel) in disc.pixels_mut().iter_mut().enumerate() {
-        *pixel = disc_pixel(index as i32 % size, index as i32 / size, size, fill, alpha);
+    let (mut x, mut y) = (0, 0);
+    for pixel in disc.pixels_mut() {
+        *pixel = disc_pixel(x, y, size, fill, alpha);
+        x += 1;
+        if x == size {
+            (x, y) = (0, y + 1);
+        }
     }
     unsafe { GdiAlphaBlend(dc, area.left, area.top, size, size, disc.dc, 0, 0, size, size, PREMULTIPLIED) };
 }
@@ -1020,12 +1042,13 @@ fn contains(rect: &RECT, p: POINT) -> bool {
 }
 
 /// Rectangle between two drag points in any direction, clamped to the frame.
+/// The drag starts inside the frame, so each side can only cross one frame edge.
 fn normalize(a: POINT, b: POINT, frame_width: i32, frame_height: i32) -> RECT {
     RECT {
-        left: a.x.min(b.x).clamp(0, frame_width),
-        top: a.y.min(b.y).clamp(0, frame_height),
-        right: a.x.max(b.x).clamp(0, frame_width),
-        bottom: a.y.max(b.y).clamp(0, frame_height),
+        left: a.x.min(b.x).max(0),
+        top: a.y.min(b.y).max(0),
+        right: a.x.max(b.x).min(frame_width),
+        bottom: a.y.max(b.y).min(frame_height),
     }
 }
 
@@ -1202,7 +1225,7 @@ mod tests {
         let near_edge = alpha(66, 12); // 4 px above the top edge
         assert!(near_edge > 0 && near_edge < full);
         assert_eq!(shadow_pixel(66, 12, 100, 60, 16, 8) & 0x00FF_FFFF, 0); // black, premultiplied
-        // place_shadow fills this inner area with the center value without computing it.
+        // Flat everywhere under the snip, away from its edges.
         for (x, y) in [(24, 24), (107, 24), (24, 67), (107, 67), (60, 40)] {
             assert_eq!(alpha(x, y), full, "({x}, {y})");
         }
